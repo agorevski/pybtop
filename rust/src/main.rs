@@ -36,15 +36,24 @@ enum Message {
     Input(io::Result<Event>),
 }
 
+enum Request {
+    Sample,
+    Release,
+}
+
 // A slow sampler may queue one more refresh, never an unbounded backlog.
 fn worker<T: Default + 'static>(
     tx: SyncSender<Message>,
     sample: fn(&mut T) -> Message,
-) -> SyncSender<()> {
+) -> SyncSender<Request> {
     let (tick, requests) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let mut sampler = None;
-        while requests.recv().is_ok() {
+        while let Ok(request) = requests.recv() {
+            if matches!(request, Request::Release) {
+                sampler = None;
+                continue;
+            }
             let result = sample(sampler.get_or_insert_with(T::default));
             if tx.send(result).is_err() {
                 break;
@@ -76,6 +85,19 @@ struct Timings {
     processes: Option<Duration>,
     frames: u64,
     elapsed: Duration,
+}
+
+fn local_clock() -> String {
+    // Use the host's timezone without a subprocess or a date/time dependency.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut local = std::mem::MaybeUninit::uninit();
+        if libc::localtime_r(&now, local.as_mut_ptr()).is_null() {
+            return String::new();
+        }
+        let t = local.assume_init();
+        format!("{:02}:{:02}:{:02}", t.tm_hour, t.tm_min, t.tm_sec)
+    }
 }
 
 fn run(app: &mut App, start: Instant, times: &mut Timings) -> io::Result<()> {
@@ -111,10 +133,17 @@ fn run(app: &mut App, start: Instant, times: &mut Timings) -> io::Result<()> {
         }
     });
     let mut dirty = true;
+    let mut next_clock = start;
     let mut last_tick = None;
     let mut active = (false, false, false);
+    let mut gpu_loaded = false;
     while !app.quit && !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
+        if app.settings.d.panels[0] && now >= next_clock {
+            app.settings.d.clock = local_clock();
+            next_clock = now + Duration::from_secs(1);
+            dirty = true;
+        }
         if app.expires.is_some_and(|deadline| deadline <= now) {
             app.settings.d.status.clear();
             app.expires = None;
@@ -123,16 +152,26 @@ fn run(app: &mut App, start: Instant, times: &mut Timings) -> io::Result<()> {
         let d = &app.settings.d;
         let interval = Duration::from_millis(d.interval);
         let due = last_tick.is_none_or(|last: Instant| now >= last + interval);
-        let next = (!d.paused, !d.paused && d.panels[3], !d.paused && d.show_gpu);
+        let next = (
+            !d.paused,
+            !d.paused && d.panels[3],
+            !d.paused && d.show_gpu && d.panels[0],
+        );
         if next.0 && (due || !active.0) {
-            let _ = sys.try_send(());
+            let _ = sys.try_send(Request::Sample);
             last_tick = Some(now);
         }
         if next.1 && (due || !active.1) {
-            let _ = procs.try_send(());
+            let _ = procs.try_send(Request::Sample);
         }
-        if next.2 && (due || !active.2) {
-            let _ = gpu.try_send(());
+        if next.2 && (due || !gpu_loaded || !active.2) {
+            gpu_loaded |= gpu.try_send(Request::Sample).is_ok();
+        } else if gpu_loaded && (!d.show_gpu || !d.panels[0]) {
+            // Keep the driver loaded during pause, but release it on the worker
+            // thread when hidden. Retry if a previous sample is still queued.
+            if gpu.try_send(Request::Release).is_ok() {
+                gpu_loaded = false;
+            }
         }
         active = next;
         if dirty {
@@ -181,7 +220,10 @@ fn run(app: &mut App, start: Instant, times: &mut Timings) -> io::Result<()> {
                     app.processes(procs);
                     times.processes.get_or_insert_with(|| start.elapsed());
                 }
-                Message::Gpus(gpus) => app.settings.d.gpus = gpus,
+                Message::Gpus(gpus) if app.settings.d.show_gpu && app.settings.d.panels[0] => {
+                    app.gpus(gpus)
+                }
+                Message::Gpus(_) => continue,
             }
             dirty = true;
         }
@@ -208,6 +250,10 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
         return Err("an interactive terminal is required (try --help)".into());
     }
     let mut app = App::new(settings::Settings::load(&cli));
+    let configured_gpu = app.settings.d.show_gpu;
+    if cli.no_gpu {
+        app.settings.d.show_gpu = false;
+    }
     let original = app.settings.serialize();
     let mut times = Timings::default();
     run(&mut app, start, &mut times)?;
@@ -223,7 +269,10 @@ fn launch() -> Result<(), Box<dyn std::error::Error>> {
     }
     let current = app.settings.serialize();
     if current != original {
-        settings::save(&current)?;
+        if cli.no_gpu && !app.settings.d.show_gpu {
+            app.settings.d.show_gpu = configured_gpu;
+        }
+        settings::save(&app.settings.serialize())?;
     }
     Ok(())
 }

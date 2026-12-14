@@ -9,7 +9,7 @@ use std::time::Instant;
 #[derive(Default)]
 pub struct SystemSampler {
     cpu: BTreeMap<Option<u32>, CpuTime>,
-    disks: Counters,
+    disks: HashMap<String, BlockIo>,
     networks: Counters,
     last: Option<Instant>,
 }
@@ -292,6 +292,7 @@ fn memory(info: &str, arc: &str, system: &mut System) {
             _ => (),
         }
     }
+    system.mem_free = free;
     system.mem_available = available.unwrap_or(free);
     let arc_value = |key: &str| {
         arc.lines().find_map(|line| {
@@ -373,15 +374,25 @@ fn disk_space(path: &str) -> Option<(u64, u64)> {
     (total > 0).then_some((total, used))
 }
 
-fn block_io(stat: &str) -> Option<(u64, u64)> {
+#[derive(Debug, PartialEq)]
+struct BlockIo {
+    bytes: (u64, u64),
+    busy_ms: u64,
+}
+
+fn block_io(stat: &str) -> Option<BlockIo> {
     let mut fields = stat.split_ascii_whitespace();
     // Linux block counters use 512-byte sectors, even on 4 KiB devices.
     let read = fields.nth(2)?.parse::<u64>().ok()?;
     let written = fields.nth(3)?.parse::<u64>().ok()?;
-    Some((read.saturating_mul(512), written.saturating_mul(512)))
+    let busy_ms = fields.nth(2)?.parse().ok()?;
+    Some(BlockIo {
+        bytes: (read.saturating_mul(512), written.saturating_mul(512)),
+        busy_ms,
+    })
 }
 
-fn disks(counters: &mut Counters, elapsed: f64) -> Vec<Disk> {
+fn disks(counters: &mut HashMap<String, BlockIo>, elapsed: f64) -> Vec<Disk> {
     let previous = std::mem::take(counters);
     let mut seen = HashSet::new();
     let mut result = Vec::new();
@@ -409,7 +420,12 @@ fn disks(counters: &mut Counters, elapsed: f64) -> Vec<Disk> {
             block_io(&read(format!("/sys/class/block/{name}/stat")))
         });
         if let Some(io) = io {
-            (disk.read_bps, disk.write_bps) = rates(io, previous.get(source), elapsed);
+            let prev = previous.get(source);
+            (disk.read_bps, disk.write_bps) = rates(io.bytes, prev.map(|v| &v.bytes), elapsed);
+            disk.busy = Some(prev.filter(|_| elapsed > 0.0).map_or(0, |old| {
+                let ms = io.busy_ms.saturating_sub(old.busy_ms);
+                (ms as f64 / (elapsed * 10.0)).round().min(100.0) as u64
+            }));
             counters.insert(source.to_owned(), io);
         }
         result.push(disk);
@@ -539,7 +555,13 @@ mod tests {
         for kind in ["nfs", "cifs", "fuse.sshfs", "autofs", "tmpfs"] {
             assert!(local_mount(&mount.replace("ext4", kind)).is_none());
         }
-        assert_eq!(block_io("17 1 20 2 14 3 12 4 0 6 7"), Some((10240, 6144)));
+        assert_eq!(
+            block_io("17 1 20 2 14 3 12 4 0 6 7"),
+            Some(BlockIo {
+                bytes: (10240, 6144),
+                busy_ms: 6
+            })
+        );
     }
 
     #[test]

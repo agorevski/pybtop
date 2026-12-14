@@ -1,9 +1,10 @@
 use crate::app::{App, Modal, OPTIONS};
+use crate::ui::Palette;
 use ratatui::{
     layout::Rect,
     style::{Color, Style, Stylize},
     text::Line,
-    widgets::{Block, Clear, Paragraph, Wrap},
+    widgets::{Block, BorderType, Clear, Paragraph, Wrap},
     Frame,
 };
 
@@ -32,19 +33,23 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     let Some(modal) = &app.modal else { return };
     let area = f.area();
     let d = &app.settings.d;
+    let p = Palette::new(d.low_color);
     let (title, width, lines, footer): (_, u16, Vec<Line>, _) = match modal {
         Modal::Help => (
-            " Keyboard & mouse ",
+            "┐help┌",
             70,
             HELP.iter()
                 .map(|(key, label)| {
-                    Line::from(vec![format!("  {key:<17}").cyan().bold(), (*label).into()])
+                    Line::from(vec![
+                        format!("  {key:<17}").fg(p.title).bold(),
+                        (*label).into(),
+                    ])
                 })
                 .collect(),
             " Any key closes help ",
         ),
         Modal::Menu => (
-            " Menu ",
+            "┐menu┌",
             36,
             ["Options", "Help", "Quit"]
                 .into_iter()
@@ -80,7 +85,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 })
                 .collect();
             (
-                " Options ",
+                "┐options┌",
                 46,
                 lines,
                 " ↑ ↓ select  ← → change  Esc close ",
@@ -99,7 +104,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             66,
             vec![
                 format!("  Send signal {signal} to PID {pid}?").into(),
-                format!("  {name}").yellow().into(),
+                format!("  {name}").fg(p.title).into(),
             ],
             " y confirm  Any other key cancels ",
         ),
@@ -118,14 +123,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if matches!(modal, Modal::Options | Modal::Menu) {
         lines[app.choice] = lines[app.choice]
             .clone()
-            .style(Style::default().bg(Color::Cyan).black().bold());
+            .style(Style::default().bg(p.selected_bg).fg(p.selected_fg).bold());
     }
     let block = Block::bordered()
-        .title(title.bold())
-        .title_bottom(footer)
-        .border_style(Style::default().cyan());
+        .border_type(BorderType::Rounded)
+        .title(title.fg(p.title).bold())
+        .title_bottom(footer.fg(p.title))
+        .border_style(Style::default().fg(p.cpu));
     f.render_widget(
         Paragraph::new(lines)
+            .style(Style::default().fg(p.main).bg(Color::Black))
             .block(block)
             .wrap(Wrap { trim: false }),
         rect,

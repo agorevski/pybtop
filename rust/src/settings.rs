@@ -16,6 +16,7 @@ Usage: pybtop-rs [options]
   -u, --update MS     Sampling interval (100–86400000 ms)
   -p, --preset ID     0 all, 1 CPU/processes, 2 system, 3 CPU/network
   -lc, --low-color    Use basic terminal colors (-t on, +t off)
+  --no-gpu            Start without loading NVIDIA libraries (5 enables GPU monitoring)
   --debug             Print startup and drawing times on exit
   --utf-force         Assume a UTF-8 terminal (already the default)
   -v, --version       Print version
@@ -28,6 +29,7 @@ pub struct Cli {
     pub interval: Option<u64>,
     pub preset: Option<usize>,
     pub low_color: Option<bool>,
+    pub no_gpu: bool,
     pub debug: bool,
 }
 
@@ -60,6 +62,7 @@ pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Cli>, Stri
             }
             "-t" | "--tty_on" | "-lc" | "--low-color" => cli.low_color = Some(true),
             "+t" | "--tty_off" => cli.low_color = Some(false),
+            "--no-gpu" => cli.no_gpu = true,
             "--debug" => cli.debug = true,
             "--utf-force" => (),
             _ => return Err(format!("Unknown option {arg:?}. Try --help.")),
@@ -115,9 +118,17 @@ impl Settings {
         d.interval = cli.interval.unwrap_or(d.interval);
         d.low_color = cli.low_color.unwrap_or(d.low_color);
         if let Some(id) = cli.preset {
-            d.panels = PRESETS[id];
+            settings.apply_preset(id);
         }
         settings
+    }
+
+    pub fn apply_preset(&mut self, id: usize) {
+        self.d.preset = Some(id);
+        self.d.panels = PRESETS[id];
+        self.d.cpu_bottom = id == 1;
+        self.d.proc_left = false;
+        self.d.mem_below_net = false;
     }
 
     fn apply(&mut self, text: &str) {
@@ -138,6 +149,9 @@ impl Settings {
                 }
                 "update_ms" => d.interval = v.parse().unwrap_or(d.interval).clamp(MIN_MS, MAX_MS),
                 "proc_tree" => d.tree = flag(d.tree),
+                "cpu_bottom" => d.cpu_bottom = flag(d.cpu_bottom),
+                "proc_left" => d.proc_left = flag(d.proc_left),
+                "mem_below_net" => d.mem_below_net = flag(d.mem_below_net),
                 "proc_sorting" => {
                     d.sort = Sort::ALL
                         .into_iter()
@@ -174,6 +188,9 @@ impl Settings {
             d.interval, d.sort.label(), self.iface
         );
         for (key, enabled) in [
+            ("cpu_bottom", d.cpu_bottom),
+            ("proc_left", d.proc_left),
+            ("mem_below_net", d.mem_below_net),
             ("proc_tree", d.tree),
             ("proc_reversed", d.reverse),
             ("proc_per_core", d.per_core),

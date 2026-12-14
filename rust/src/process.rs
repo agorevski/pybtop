@@ -1,15 +1,16 @@
-use crate::model::{Dashboard, Process, ProcessRow, Sort};
+use crate::model::{CpuHistory, Dashboard, Process, ProcessRow, Sort};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Default)]
 pub struct ProcessSampler {
-    previous: HashMap<(i32, u64), u64>,
+    previous: HashMap<(i32, u64), (u64, CpuHistory)>,
     last_sample: Option<Instant>,
 }
 
@@ -141,7 +142,7 @@ impl ProcessSampler {
             .ok()
             .and_then(|s| s.split_ascii_whitespace().next()?.parse::<f64>().ok())
             .unwrap_or_default();
-        let mut users = HashMap::new();
+        let mut users = HashMap::<u32, Arc<str>>::new();
         let mut current = HashMap::with_capacity(self.previous.len());
         let mut processes = Vec::with_capacity(self.previous.len());
         let mut buf = Vec::with_capacity(4096);
@@ -163,7 +164,10 @@ impl ProcessSampler {
             };
             let Ok(meta) = entry.metadata() else { continue };
             let uid = meta.uid();
-            p.user = users.entry(uid).or_insert_with(|| user_name(uid)).clone();
+            p.user = users
+                .entry(uid)
+                .or_insert_with(|| user_name(uid).into())
+                .clone();
             if !p.kernel {
                 path.set_file_name("cmdline");
                 buf.clear();
@@ -172,19 +176,24 @@ impl ProcessSampler {
                     .is_ok()
                 {
                     let command = String::from_utf8_lossy(&buf);
-                    p.command = printable(command.trim_end_matches('\0'));
+                    p.command = printable(command.trim_end_matches('\0')).into_boxed_str();
                 }
             }
             let key = (pid, p.start);
-            current.insert(key, ticks);
+            let previous = self.previous.get(&key);
             update_usage(
                 &mut p,
                 ticks,
-                self.previous.get(&key).copied(),
+                previous.map(|&(ticks, _)| ticks),
                 capacity,
                 uptime,
                 hz,
             );
+            if let Some(&(_, history)) = previous {
+                p.cpu_history = history;
+            }
+            p.cpu_history.push(p.cpu);
+            current.insert(key, (ticks, p.cpu_history));
             processes.push(p);
         }
         self.previous = current;
@@ -206,9 +215,9 @@ fn sort_indices(
         Sort::Command => indices.sort_by_cached_key(|&i| {
             let p = &processes[i];
             if p.command.is_empty() {
-                &p.name
+                p.name.as_str()
             } else {
-                &p.command
+                p.command.as_ref()
             }
             .to_lowercase()
         }),
@@ -379,15 +388,27 @@ mod tests {
     }
 
     #[test]
+    fn cpu_history_keeps_the_latest_five_braille_cells_in_display_order() {
+        let mut history = CpuHistory::default();
+        for value in 0..13 {
+            history.push(value as f64);
+        }
+        assert!(history.newest_first().eq((3..13).rev()));
+    }
+
+    #[test]
     fn sampler_matches_live_start_ticks_and_resets_reused_pid() {
         let pid = std::process::id() as i32;
         let start = start_ticks(pid).unwrap();
         let mut sampler = ProcessSampler::default();
-        sampler.previous.insert((pid, start + 1), 0);
+        let mut history = CpuHistory::default();
+        history.push(90.0);
+        sampler.previous.insert((pid, start + 1), (0, history));
         sampler.last_sample = Some(Instant::now());
         let p = sampler.sample().into_iter().find(|p| p.pid == pid).unwrap();
         assert_eq!(p.start, start);
         assert_eq!(p.cpu, 0.0);
+        assert!(p.cpu_history.newest_first().eq([0]));
         assert!(!p.user.is_empty() && !p.kernel);
         assert!(!sampler.previous.contains_key(&(pid, start + 1)));
     }

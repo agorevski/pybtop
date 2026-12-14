@@ -1,12 +1,12 @@
 use crate::{
-    model::{Action, Dashboard, History, Process, Sort, System},
+    model::{Action, Dashboard, Gpu, Process, Sort, System},
     process,
     settings::{Settings, MAX_MS, MIN_MS, PRESETS},
 };
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     time::{Duration, Instant},
@@ -84,27 +84,54 @@ impl App {
         d.network = index;
         d.system = sys;
         let net = d.system.networks.get(index);
-        let mem = d.system.mem_used.saturating_mul(100) / d.system.mem_total.max(1);
-        let History {
-            cpu,
-            mem: memory,
-            down,
-            up,
-        } = &mut d.history;
-        for (hist, value) in [
-            (cpu, d.system.cpu.round() as u64),
-            (memory, mem),
-            (down, net.map_or(0, |n| n.down_bps)),
-            (up, net.map_or(0, |n| n.up_bps)),
-        ] {
-            if hist.len() == 360 {
-                hist.pop_front();
+        let pct = |v: u64| (v as f64 * 100.0 / d.system.mem_total.max(1) as f64).round() as u64;
+        let h = &mut d.history;
+        h.disk_busy.retain(|mount, _| {
+            d.system
+                .disks
+                .iter()
+                .any(|disk| disk.mount == *mount && disk.busy.is_some())
+        });
+        for disk in &d.system.disks {
+            if let Some(busy) = disk.busy {
+                append(
+                    h.disk_busy.entry(disk.mount.clone()).or_default(),
+                    busy,
+                    360,
+                );
             }
-            hist.push_back(value);
+        }
+        h.cores.resize_with(d.system.cores.len(), VecDeque::new);
+        for (hist, value) in h.cores.iter_mut().zip(&d.system.cores) {
+            append(hist, value.round() as u64, 40);
+        }
+        for (hist, value) in [
+            (&mut h.cpu, d.system.cpu.round() as u64),
+            (
+                &mut h.temp,
+                d.system.temp_c.unwrap_or_default().round() as u64,
+            ),
+            (&mut h.mem, pct(d.system.mem_used)),
+            (&mut h.available, pct(d.system.mem_available)),
+            (&mut h.cached, pct(d.system.mem_cached)),
+            (&mut h.free, pct(d.system.mem_free)),
+            (&mut h.down, net.map_or(0, |n| n.down_bps)),
+            (&mut h.up, net.map_or(0, |n| n.up_bps)),
+        ] {
+            append(hist, value, 360);
         }
         if rescale {
             self.rebuild(self.selected().map(identity));
         }
+    }
+
+    pub fn gpus(&mut self, gpus: Vec<Gpu>) {
+        let d = &mut self.settings.d;
+        d.history.gpus.resize_with(gpus.len(), VecDeque::new);
+        for (hist, gpu) in d.history.gpus.iter_mut().zip(&gpus) {
+            append(hist, gpu.utilization.unwrap_or_default().into(), 360);
+        }
+        d.gpus = gpus;
     }
 
     fn selected(&self) -> Option<&Process> {
@@ -126,6 +153,12 @@ impl App {
                 .collect();
         }
         self.settings.d.processes = processes;
+        let d = &mut self.settings.d;
+        if let Some(id) = d.detail {
+            if let Some(p) = d.processes.iter().find(|p| identity(p) == id) {
+                append(&mut d.history.detail_mem, p.rss, 360);
+            }
+        }
         self.rebuild(id);
     }
 
@@ -208,7 +241,26 @@ impl App {
                             };
                             match action {
                                 Action::Key(c) => Char(c),
+                                Action::Left => Left,
+                                Action::Right => Right,
+                                Action::ClearFilter => Delete,
+                                Action::Interval(increase) => {
+                                    change_interval(d, increase);
+                                    return true;
+                                }
+                                Action::Scroll(start) => {
+                                    let offset = d.selected.saturating_sub(d.scroll);
+                                    d.scroll = start.min(d.rows.len().saturating_sub(d.page));
+                                    d.selected =
+                                        (d.scroll + offset).min(d.rows.len().saturating_sub(1));
+                                    return true;
+                                }
                                 Action::Detail => Enter,
+                                Action::HideDetail => {
+                                    d.detail = None;
+                                    d.history.detail_mem.clear();
+                                    return true;
+                                }
                                 Action::Row(i) if i == d.selected => Enter,
                                 Action::Row(i) => {
                                     d.selected = i.min(d.rows.len().saturating_sub(1));
@@ -307,19 +359,19 @@ impl App {
             Char(c @ '1'..='4') => {
                 let i = (c as u8 - b'1') as usize;
                 d.panels[i] = !d.panels[i];
+                d.preset = None;
             }
             Char('5') => d.show_gpu = !d.show_gpu,
             Char('d') => d.show_disks = !d.show_disks,
             Char('i') => d.io_mode = !d.io_mode,
             Char('L') => d.low_color = !d.low_color,
             Char('p' | 'P') => {
-                let index = PRESETS.iter().position(|&panels| panels == d.panels);
                 let next = if key == Char('p') {
-                    index.map_or(0, |i| i + 1)
+                    d.preset.map_or(0, |i| i + 1)
                 } else {
-                    index.unwrap_or(0) + PRESETS.len() - 1
+                    d.preset.unwrap_or(0) + PRESETS.len() - 1
                 };
-                d.panels = PRESETS[next % PRESETS.len()];
+                self.settings.apply_preset(next % PRESETS.len());
             }
             Char('b' | 'n') if !d.system.networks.is_empty() => {
                 let len = d.system.networks.len();
@@ -354,8 +406,18 @@ impl App {
             PageDown => d.selected = (d.selected + d.page.max(1)).min(last),
             Home => d.selected = 0,
             End => d.selected = last,
-            Enter => d.detail = if d.detail == id { None } else { id },
+            Enter => {
+                d.detail = if d.detail == id { None } else { id };
+                d.history.detail_mem.clear();
+                if d.detail.is_some() {
+                    let row = &d.rows[d.selected];
+                    d.history.detail_mem.push_back(d.processes[row.index].rss);
+                }
+            }
             Char('f' | '/') => {
+                if !d.panels[3] {
+                    d.preset = None;
+                }
                 d.panels[3] = true;
                 self.filter_origin = (d.query.clone(), id, d.scroll);
                 d.filter_cursor = d.query.len();
@@ -499,6 +561,13 @@ impl App {
             }
         }
     }
+}
+
+fn append(history: &mut VecDeque<u64>, value: u64, limit: usize) {
+    if history.len() >= limit {
+        history.pop_front();
+    }
+    history.push_back(value);
 }
 
 fn reset_network(d: &mut Dashboard) {

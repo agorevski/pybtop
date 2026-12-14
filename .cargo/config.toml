@@ -1,0 +1,3 @@
+[build]
+# Bound peak compiler memory on many-core hosts. Override with cargo build -j N.
+jobs = 4

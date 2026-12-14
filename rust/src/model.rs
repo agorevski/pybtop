@@ -1,4 +1,5 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct System {
@@ -14,6 +15,7 @@ pub struct System {
     pub mem_used: u64,
     pub mem_cached: u64,
     pub mem_available: u64,
+    pub mem_free: u64,
     pub swap_total: u64,
     pub swap_used: u64,
     pub disks: Vec<Disk>,
@@ -27,6 +29,7 @@ pub struct Disk {
     pub used: u64,
     pub read_bps: u64,
     pub write_bps: u64,
+    pub busy: Option<u64>,
 }
 
 #[derive(Default)]
@@ -55,16 +58,41 @@ pub struct Process {
     pub ppid: i32,
     pub start: u64,
     pub name: String,
-    pub command: String,
-    pub user: String,
+    pub command: Box<str>,
+    pub user: Arc<str>,
     pub state: char,
     pub threads: u64,
     pub nice: i32,
     pub rss: u64,
     pub cpu: f64,
+    pub cpu_history: CpuHistory,
     pub cumulative: f64,
     pub elapsed: u64,
     pub kernel: bool,
+}
+
+// Five braille cells hold ten whole-percent samples. Keep them inline rather
+// than allocating a deque and a second identity map for every process.
+#[derive(Clone, Copy, Default)]
+pub struct CpuHistory {
+    samples: [u8; 10],
+    len: u8,
+}
+
+impl CpuHistory {
+    pub fn push(&mut self, percent: f64) {
+        self.samples.rotate_left(1);
+        self.samples[9] = percent.round() as u8;
+        self.len = (self.len + 1).min(10);
+    }
+
+    pub fn newest_first(&self) -> impl Iterator<Item = u64> + '_ {
+        self.samples
+            .iter()
+            .rev()
+            .take(self.len as usize)
+            .map(|&v| u64::from(v))
+    }
 }
 
 #[derive(Default, Debug, Clone, Copy, Eq, PartialEq)]
@@ -120,7 +148,15 @@ pub struct ProcessRow {
 #[derive(Default)]
 pub struct History {
     pub cpu: VecDeque<u64>,
+    pub cores: Vec<VecDeque<u64>>,
+    pub gpus: Vec<VecDeque<u64>>,
+    pub temp: VecDeque<u64>,
+    pub detail_mem: VecDeque<u64>,
+    pub disk_busy: HashMap<String, VecDeque<u64>>,
     pub mem: VecDeque<u64>,
+    pub available: VecDeque<u64>,
+    pub free: VecDeque<u64>,
+    pub cached: VecDeque<u64>,
     pub down: VecDeque<u64>,
     pub up: VecDeque<u64>,
 }
@@ -131,6 +167,12 @@ pub enum Action {
     Sort(Sort),
     Row(usize),
     Detail,
+    HideDetail,
+    Left,
+    Right,
+    ClearFilter,
+    Scroll(usize),
+    Interval(bool),
 }
 
 #[derive(Default)]
@@ -154,6 +196,11 @@ pub struct Dashboard {
     pub per_core: bool,
     pub mem_bytes: bool,
     pub panels: [bool; 4],
+    pub preset: Option<usize>,
+    pub clock: String,
+    pub cpu_bottom: bool,
+    pub proc_left: bool,
+    pub mem_below_net: bool,
     pub show_gpu: bool,
     pub show_disks: bool,
     pub io_mode: bool,

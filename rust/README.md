@@ -11,8 +11,16 @@ From this directory with a recent stable Rust toolchain:
 cargo build --release --locked
 ./target/release/pybtop-rs
 ./target/release/pybtop-rs -u 500 -p 1
+./target/release/pybtop-rs --no-gpu
 ./target/release/pybtop-rs --help
 ```
+
+Cargo uses four build jobs by default in this repository to reduce peak compiler memory.
+For smaller machines use `cargo build --release --locked -j 2` or `-j 1`.
+
+On NVIDIA machines, `--no-gpu` skips loading the driver libraries at startup without changing
+your saved preference. Press `5` to turn GPU monitoring on or off. Hiding the GPU readings
+or CPU panel releases the NVML collector; some driver memory may remain mapped until exit.
 
 For a command on your PATH, use `cargo install --locked --path .` with Cargo's bin directory
 on your PATH. Run the executable rather than `cargo run` to skip Cargo's startup checks.
@@ -43,18 +51,21 @@ Rate counters need two samples. If a collector falls behind, only one more refre
 | Enter / Esc / Ctrl+U | Apply, cancel, or clear filter input; Delete clears an applied filter |
 | `t` / `k` / `s` | Request termination, kill, or a custom signal; only `y` confirms |
 
-Click panel labels and footer shortcuts, click headings to sort, or click a selected row to
-inspect it. Use the mouse wheel to navigate. Signal delivery requires Linux `pidfd` support;
+The numbered panel titles and border controls are clickable. The CPU border holds the menu,
+preset, clock and refresh interval. GPU readings share the CPU panel. Click process headings
+to sort, or click a selected row to inspect it. Use the mouse wheel to navigate.
+Signal delivery requires Linux `pidfd` support;
 the process start time is checked before delivery to avoid targeting a reused PID.
 
 ## Settings and differences
 
 On first use, supported settings are read from `$XDG_CONFIG_HOME/pybtop/btop.conf`
 (normally `~/.config/pybtop/btop.conf`). Changed preferences are saved on exit to **`rust.conf`**
-in the same directory, never to the Python file. The Rust port uses a compact native layout,
-its own palette and built-in presets rather than loading Python's themes and custom preset
-definitions. `-lc` and `-t` select basic colors. The detail view is a summary, not the Python
-history graphs. Process commands are read up to 64 KiB. GPU readings are optional and depend
+in the same directory, never to the Python file. The Rust port follows pybtop's Default colors,
+braille graphs and panel layout. `cpu_bottom`, `proc_left` and `mem_below_net` control panel
+positions. Preset 1 puts processes above CPU. Custom theme files and preset definitions
+aren't loaded. `-lc` and `-t` select basic colors.
+Process commands are read up to 64 KiB. GPU readings are optional and depend
 on the installed driver and device.
 
 ## Validate and measure
