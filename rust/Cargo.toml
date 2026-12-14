@@ -1,0 +1,15 @@
+[package]
+name = "pybtop-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Native Linux terminal resource monitor"
+
+[dependencies]
+crossterm = "0.28"
+libc = "0.2"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+signal-hook = "0.3"
+unicode-width = "0.2"
+
+[profile.release]
+strip = true

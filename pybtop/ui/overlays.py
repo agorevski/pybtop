@@ -1,10 +1,12 @@
-"""Overlay screens: help (verbatim from btop 1.3.0), options, menu, prompts, and the size warning."""
+"""Overlay screens: help, options, menu, prompts, and the size warning."""
 
 from __future__ import annotations
 
+from textwrap import wrap
 from typing import Callable
 
 from ..render.ansi import Canvas
+from ..theme import SYSTEM_THEME_DIR
 from .draw import draw_box, draw_title_buttons, text
 from .palette import Palette
 
@@ -14,63 +16,64 @@ MouseHook = Callable[[str, int, int, int, int], None]
 BOX_W = 78
 MENU_ITEMS = ["Options", "Help", "Quit"]
 
-# Verbatim help pages from btop 1.3.0 (inner text, box borders removed).
 HELP_PAGE_1 = [
-    "        Key:        Description:",
-    "       Mouse 1      Clicks buttons and selects in process list.",
-    "    Mouse scroll    Scrolls any scrollable list/text under cursor.",
-    "       Esc, m       Toggles main menu.",
-    "          p         Cycle view presets forwards.",
-    "      shift + p     Cycle view presets backwards.",
-    "          1         Toggle CPU box.",
-    "          2         Toggle MEM box.",
-    "          3         Toggle NET box.",
-    "          4         Toggle PROC box.",
-    "          5         Toggle GPU box.",
-    "          d         Toggle disks view in MEM box.",
-    "        F2, o       Shows options.",
-    "      F1, ?, h      Shows this window.",
-    "      ctrl + z      Sleep program and put in background.",
-    "     q, ctrl + c    Quits program.",
-    "        +, -        Add/Subtract 100ms to/from update timer.",
-    "      Up, Down      Select in process list.",
-    "        Enter       Show detailed information for selected process.",
-    "      Spacebar      Expand/collapse the selected process in tree view.",
-    "   Pg Up, Pg Down   Jump 1 page in process list.",
-    "      Home, End     Jump to first or last page in process list.",
-    "     Left, Right    Select previous/next sorting column.",
-    "        b, n        Select previous/next network device.",
-    "          i         Toggle disks io mode with big graphs.",
-    "          z         Toggle totals reset for current network device",
-    "          a         Toggle auto scaling for the network graphs.",
-    "          y         Toggle synced scaling mode for network graphs.",
-    "        f, /        To enter a process filter.",
-    "       delete       Clear any entered filter.",
-    "          c         Toggle per-core cpu usage of processes.",
-    "          r         Reverse sorting order in processes box.",
+    "Dashboard",
+    "h, ?, F1          Toggle help",
+    "o, F2             Toggle options",
+    "Esc, m            Toggle the main menu",
+    "q, Ctrl+C         Quit pybtop",
+    "Ctrl+Z            Suspend (resume with fg)",
+    "p, P              Next / previous preset",
+    "1, 2, 3, 4, 5     Toggle CPU, memory, network, processes or GPU",
+    "+, -              Adjust update interval by 100 ms outside tree view",
+    "",
+    "Disks and network",
+    "d, i              Toggle disks in memory / disk I/O mode",
+    "b, n              Previous / next network interface",
+    "a, y              Toggle automatic / synchronized network scaling",
+    "z                 Reset network totals",
+    "",
+    "Mouse",
+    "Click             Activate a button or select a row; click again to open",
+    "Wheel             Scroll processes, move in menus or page through help",
+    "Project           https://github.com/agorevski/pybtop",
 ]
 
 HELP_PAGE_2 = [
-    "        Key:        Description:",
-    "          e         Toggle processes tree view.",
-    "          %         Toggles memory display mode in processes box.",
-    "    Selected +, -   Expand/collapse the selected process in tree view.",
-    "     Selected t     Terminate selected process with SIGTERM - 15.",
-    "     Selected k     Kill selected process with SIGKILL - 9.",
-    "     Selected s     Select or enter signal to send to process.",
+    "Processes",
+    "Up, Down          Select the previous / next process",
+    "PgUp, PgDn        Move one page up / down",
+    "Home, End         Select the first / last process",
+    "Enter             Show or hide details for the selected process",
+    "Left, Right       Previous / next sort column",
+    "Click header      Sort by column; click again to reverse",
+    "r                 Reverse sort order",
+    "e                 Toggle tree view",
+    "Space, +, -       Toggle, expand or collapse the selected tree branch",
+    "c, %              Toggle per-core CPU / memory as a percentage",
+    "t, k              Terminate (SIGTERM) / kill (SIGKILL); y confirms",
+    "s                 Enter a signal number, then Enter and y to confirm",
     "",
-    "                    For bug reporting and project updates, visit:",
-    "                    https://github.com/aristocratos/btop",
+    "Live filter",
+    "f, /              Filter as you type by program, command, PID or user",
+    "Left, Right       Move cursor; Backspace / Delete edit text",
+    "Ctrl+U            Clear the text while typing",
+    "Enter, Esc        Apply the filter / cancel edits",
+    "Delete            Clear the applied filter",
 ]
 
 HELP_PAGES = [HELP_PAGE_1, HELP_PAGE_2]
 
 
 def _frame(canvas: Canvas, row: int, col: int, height: int, width: int, pal: Palette, title: str, footer: str) -> None:
+    # fill_rect resets backgrounds (including to terminal default), but preserves glyphs.
+    canvas.fill_rect(row, col, height, width, pal.bg)
+    for r in range(row, row + height):
+        canvas.put(r, col, " " * width)
     draw_box(canvas, row, col, height, width, pal.box("cpu"), True)
     draw_title_buttons(canvas, row, col, width, pal.box("cpu"), [(title, pal.title, True)], start=2)
     if footer:
-        canvas.put(row + height - 1, col + 2, footer, fg=pal.hi_fg)
+        canvas.put(row + height - 1, col + 2, f" {footer} ", fg=pal.title, bold=True)
 
 
 def center(width: int, screen: int, size: int) -> int:
@@ -78,85 +81,92 @@ def center(width: int, screen: int, size: int) -> int:
 
 
 def draw_help(canvas: Canvas, pal: Palette, page: int) -> None:
-    lines = HELP_PAGES[min(page, len(HELP_PAGES) - 1)]
-    height = 36
+    page = max(0, min(page, len(HELP_PAGES) - 1))
+    height = max(map(len, HELP_PAGES)) + 2
     width = BOX_W
     row = center(width, canvas.height, height)
     col = center(width, canvas.width, width)
-    footer = f"↑ page {page + 1}/{len(HELP_PAGES)} ↓"
+    footer = f"page {page + 1}/{len(HELP_PAGES)}  ↑ ↓ / ← → / PgUp PgDn / wheel: navigate  Esc or q: close"
     _frame(canvas, row, col, height, width, pal, "help", footer)
-    for i in range(height - 2):
-        line = lines[i] if i < len(lines) else ""
-        text(canvas, row + 1 + i, col + 1, f"{line:<{width - 2}}"[: width - 2], pal.main_fg)
+    key_width = 18
+    for i, line in enumerate(HELP_PAGES[page]):
+        text(canvas, row + 1 + i, col + 2, line[:key_width], pal.title, bold=True)
+        text(canvas, row + 1 + i, col + 2 + key_width, line[key_width:], pal.main_fg)
 
 
 # Options shown in the overlay. Each entry: (label, config key, kind, choices, description).
 OPTIONS = [
     ("Color theme", "color_theme", "theme", None,
-     ["Set color theme.", "", "Choose from all theme files in (usually)",
-      '"/usr/[local/]share/btop/themes" and', '"~/.config/btop/themes".', "",
-      '"Default" for builtin default theme.', '"TTY" for builtin 16-color theme.']),
+     ["Choose Default, TTY (16 colors) or an installed theme.", "",
+      "User themes override system themes:", "$XDG_CONFIG_HOME/pybtop/themes",
+      "(default: ~/.config/pybtop/themes)", SYSTEM_THEME_DIR]),
     ("Theme background", "theme_background", "bool", None,
-     ["If the theme set background should be shown.", "",
-      "Set to False if you want terminal background", "transparency."]),
+     ["Use the theme background. Turn this off to keep your terminal background."]),
     ("Truecolor", "truecolor", "bool", None,
-     ["Sets if 24-bit truecolor should be used, will convert", "24-bit colors to 256 color (6x6x6 color cube)", "if false."]),
+     ["Use 24-bit colors instead of the 256-color palette."]),
     ("Force tty", "force_tty", "bool", None,
-     ["Force 16-color mode and TTY theme; sets all graph", "symbols to tty."]),
+     ["Force the 16-color TTY theme and TTY graph symbols."]),
     ("Vim keys", "vim_keys", "bool", None,
-     ['Enable "h,j,k,l,g,G" keys for directional control.']),
+     ["Save the Vim navigation preference. pybtop uses arrow keys."]),
     ("Rounded corners", "rounded_corners", "bool", None,
-     ["Rounded corners on boxes."]),
+     ["Round the corners of dashboard panels."]),
     ("Graph symbol", "graph_symbol", "choice", ["braille", "block", "tty"],
-     ['Default symbols to use for graph creation.']),
+     ["Set the default symbols for graphs."]),
     ("Update ms", "update_ms", "int", None,
-     ["Update time in milliseconds. Use +/- to change it by 100 ms."]),
+     ["Set the refresh interval in milliseconds. Each step changes it by 100 ms."]),
     ("Base 10 sizes", "base_10_sizes", "bool", None,
-     ["Use base 10 for bits/bytes sizes, KB = 1000 instead of KiB = 1024."]),
+     ["Save the preference for decimal units (1 KB = 1000 bytes) instead of binary (1 KiB = 1024 bytes)."]),
     ("Background update", "background_update", "bool", None,
-     ["Update main ui in background when menus are showing."]),
+     ["Keep collecting data while a menu is open. Turn off to pause sampling until you close it."]),
     ("Show disks", "show_disks", "bool", None,
-     ["If mem box should be split to also show disks info."]),
+     ["Show disk usage in the memory panel."]),
     ("Mem graphs", "mem_graphs", "bool", None,
      ["Show graphs instead of meters for memory values."]),
     ("Show swap", "show_swap", "bool", None,
-     ["If swap memory should be shown in memory box."]),
+     ["Show swap usage when swap is available."]),
     ("Process tree", "proc_tree", "bool", None,
-     ["Show processes as a tree."]),
+     ["Group processes under their parents. Use Space to fold or unfold a branch."]),
     ("Reverse sorting", "proc_reversed", "bool", None,
-     ["Reverse sorting order, True or False."]),
+     ["Reverse the order of the process list."]),
     ("Process per core", "proc_per_core", "bool", None,
-     ["If process cpu usage should be of the core it's running on", "or usage of the total available cpu power."]),
+     ["Measure process CPU usage against one core instead of total CPU capacity."]),
 ]
 
 
 def draw_options(canvas: Canvas, pal: Palette, selected: int, values: dict, mouse: MouseHook | None = None) -> None:
     width = BOX_W
-    height = 32
+    height = len(OPTIONS) + 4
     row = center(width, canvas.height, height)
     col = center(width, canvas.width, width)
-    _frame(canvas, row, col, height, width, pal, "options", "↑ ↓ select  ← → change  esc close")
-    left_w = 30
-    canvas.put(row + 1, col + 1, "Setting".ljust(left_w), fg=pal.title, bold=True)
-    canvas.put(row + 1, col + left_w + 2, "Description", fg=pal.title, bold=True)
-    visible = height - 4
-    start = max(0, selected - visible // 2)
-    for i, (label, key, kind, choices, desc) in enumerate(OPTIONS[start : start + visible]):
-        idx = start + i
-        r = row + 2 + i
+    footer = "↑ ↓ / wheel: select  ← → / Enter / Space: change  Esc or q: close"
+    _frame(canvas, row, col, height, width, pal, "options", footer)
+    value_width = 14
+    left_w = 2 + 18 + value_width
+    desc_col = col + left_w + 3
+    desc_width = width - left_w - 5
+    text(canvas, row + 1, col + 3, "Setting", pal.title, bold=True)
+    text(canvas, row + 1, col + left_w - 4, "Value", pal.title, bold=True)
+    for r in range(row + 1, row + height - 1):
+        text(canvas, r, desc_col - 2, "│", pal.box("cpu"))
+    for idx, (label, key, _, _, desc) in enumerate(OPTIONS):
+        r = row + 2 + idx
         value = _option_value(values.get(key))
         mark = "›" if idx == selected else " "
-        line = f"{mark} {label:<18}{value:>10}"
+        short_value = value if len(value) <= value_width else value[: value_width - 1] + "…"
+        line = f"{mark} {label:<18}{short_value:>{value_width}}"
         fg = pal.selected_fg if idx == selected else pal.main_fg
         bg = pal.selected_bg if idx == selected else None
         if mouse is not None:
             mouse(f"option_{idx}", r, col + 1, 1, left_w)
-        if bg is not None:
-            canvas.fill_rect(r, col + 1, 1, left_w, bg)
-        text(canvas, r, col + 1, line[:left_w].ljust(left_w), fg)
+        canvas.put(r, col + 1, line, fg=fg, bg=bg)
         if idx == selected:
-            for j, note in enumerate(desc[: height - 4]):
-                text(canvas, row + 2 + j, col + left_w + 3, note[: width - left_w - 6], pal.graph_text)
+            text(canvas, row + 1, desc_col, f"Description: {label}", pal.title, bold=True)
+            notes = [part for paragraph in desc for part in wrap(paragraph, desc_width) or [""]]
+            if short_value != value:
+                notes.extend(wrap(f"Current: {value}", desc_width))
+            for j, note in enumerate(notes[: height - 4]):
+                text(canvas, row + 2 + j, desc_col, note, pal.main_fg)
+    text(canvas, row + height - 2, desc_col, "Default: ~/.config/pybtop/btop.conf", pal.main_fg)
     if mouse is not None:  # last, so the option rows win over the frame where they overlap
         mouse("frame", row, col, height, width)
 
@@ -168,11 +178,11 @@ def _option_value(value: object) -> str:
 
 
 def draw_menu(canvas: Canvas, pal: Palette, selected: int, items: list[str], mouse: MouseHook | None = None) -> None:
-    width = 30
+    width = 42
     height = len(items) + 4
     row = center(width, canvas.height, height)
     col = center(width, canvas.width, width)
-    _frame(canvas, row, col, height, width, pal, "menu", "")
+    _frame(canvas, row, col, height, width, pal, "menu", "↑ ↓ select  Enter open  Esc close")
     for i, item in enumerate(items):
         selected_row = i == selected
         r = row + 2 + i
@@ -184,14 +194,16 @@ def draw_menu(canvas: Canvas, pal: Palette, selected: int, items: list[str], mou
 
 
 def draw_prompt(canvas: Canvas, pal: Palette, title: str, lines: list[str]) -> None:
-    width = max(len(title), *(len(x) for x in lines)) + 6
+    width = max(map(len, [title, *lines])) + 6
     width = min(max(width, 40), canvas.width - 2)
+    lines = [part for line in lines for part in wrap(line, max(1, width - 4)) or [""]]
+    lines = lines[-max(1, canvas.height - 4):]
     height = len(lines) + 4
     row = center(width, canvas.height, height)
     col = center(width, canvas.width, width)
     _frame(canvas, row, col, height, width, pal, title, "")
     for i, line in enumerate(lines):
-        text(canvas, row + 2 + i, col + 2, line[: width - 4], pal.main_fg)
+        text(canvas, row + 2 + i, col + 2, line, pal.main_fg)
 
 
 def draw_too_small(canvas: Canvas, pal: Palette, width: int, height: int, need_w: int, need_h: int) -> None:

@@ -150,7 +150,7 @@ def list_pids() -> list[int]:
         return []
 
 
-def read_process(pid: int) -> ProcessInfo | None:
+def read_process(pid: int, users: dict[int, str] | None = None) -> ProcessInfo | None:
     base = os.path.join(PROC, str(pid))
     try:
         with open(os.path.join(base, "stat"), encoding="utf-8", errors="replace") as fh:
@@ -161,7 +161,12 @@ def read_process(pid: int) -> ProcessInfo | None:
     if info is None:
         return None
     info.uid = owner_uid
-    info.user = user_name(owner_uid)
+    if users is not None and owner_uid in users:
+        info.user = users[owner_uid]
+    else:
+        info.user = user_name(owner_uid)
+        if users is not None:
+            users[owner_uid] = info.user
     info.command = read_command(pid)
     # Kernel threads have an empty cmdline and a zero RSS in the common case.
     info.kernel_thread = info.command == "" and info.rss_bytes == 0
@@ -173,28 +178,31 @@ class ProcessSampler:
 
     def __init__(self, total_memory: int) -> None:
         self.total_memory = total_memory
-        self._prev_ticks: dict[int, int] = {}
+        self._prev_ticks: dict[tuple[int, int], int] = {}
         self._prev_time: float | None = None
 
     def sample(self, per_core: bool = False, now: float | None = None) -> list[ProcessInfo]:
         now = time.monotonic() if now is None else now
         uptime = read_uptime_seconds()
         elapsed = (now - self._prev_time) if self._prev_time is not None else 0.0
-        procs: list[ProcessInfo] = []
-        for pid in list_pids():
-            info = read_process(pid)
-            if info is not None:
-                procs.append(info)
         cores = os.cpu_count() or 1
-        ticks_now: dict[int, int] = {}
-        for info in procs:
-            ticks_now[info.pid] = info.cpu_ticks
-            prev = self._prev_ticks.get(info.pid)
+        procs: list[ProcessInfo] = []
+        users: dict[int, str] = {}
+        ticks_now: dict[tuple[int, int], int] = {}
+        for pid in list_pids():
+            info = read_process(pid, users)
+            if info is None:
+                continue
+            identity = (info.pid, info.start_ticks)
+            ticks = info.cpu_ticks
+            ticks_now[identity] = ticks
+            prev = self._prev_ticks.get(identity)
             if prev is not None and elapsed > 0:
-                pct = 100.0 * (info.cpu_ticks - prev) / (elapsed * CLK_TCK)
+                pct = 100.0 * (ticks - prev) / (elapsed * CLK_TCK)
                 info.cpu_percent = max(0.0, pct if per_core else pct / cores)
-            info.cpu_cumulative = info.cpu_ticks / max(1.0, uptime * CLK_TCK - info.start_ticks)
+            info.cpu_cumulative = ticks / max(1.0, uptime * CLK_TCK - info.start_ticks)
             info.mem_percent = 100.0 * info.rss_bytes / self.total_memory if self.total_memory else 0.0
+            procs.append(info)
         self._prev_ticks = ticks_now
         self._prev_time = now
         return procs
@@ -254,11 +262,17 @@ def _sort_cpu_lazy(procs: list[ProcessInfo], reverse: bool) -> list[ProcessInfo]
 
 def filter_processes(procs: list[ProcessInfo], text: str, hide_kernel: bool = False) -> list[ProcessInfo]:
     needle = text.lower()
+    numeric = needle.isdigit()
     out = []
     for proc in procs:
         if hide_kernel and proc.kernel_thread:
             continue
-        if needle and needle not in proc.name.lower() and needle not in proc.command.lower():
+        if needle and not (
+            (numeric and needle in str(proc.pid))
+            or needle in proc.name.lower()
+            or needle in proc.user.lower()
+            or needle in proc.command.lower()
+        ):
             continue
         out.append(proc)
     return out
@@ -319,5 +333,6 @@ def _with_subtree_totals(proc: ProcessInfo, children: dict[int, list[ProcessInfo
         proc,
         cpu_percent=proc.cpu_percent + sum(c.cpu_percent for c in descendants),
         rss_bytes=proc.rss_bytes + sum(c.rss_bytes for c in descendants),
+        mem_percent=proc.mem_percent + sum(c.mem_percent for c in descendants),
         threads=proc.threads + sum(c.threads for c in descendants),
     )

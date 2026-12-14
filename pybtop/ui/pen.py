@@ -8,8 +8,7 @@ from __future__ import annotations
 
 import math
 
-from ..render.ansi import Canvas, Cell, Color, gradient_color
-from ..textsafe import printable
+from ..render.ansi import Canvas, Color, gradient_color
 
 H_LINE = "─"
 V_LINE = "│"
@@ -103,12 +102,8 @@ class Pen:
     def write(self, text: str, fg: Color | None = None, bold: bool | None = None) -> None:
         if fg is not None or bold is not None:
             self.style(fg=fg, bold=bold)
-        for ch in printable(text):
-            row, col = self.y - 1, self.x - 1
-            if 0 <= row < self.canvas.height and 0 <= col < self.canvas.width:
-                cell_bg = self.bg if self.bg is not None else self.canvas.cells[row][col].bg
-                self.canvas.cells[row][col] = Cell(ch, self.fg, cell_bg, self.bold)
-            self.x += 1
+        self.canvas.put(self.y - 1, self.x - 1, text, self.fg, self.bg, self.bold)
+        self.x += len(text)
 
     def skip_cells(self, count: int) -> None:
         self.r(count)

@@ -8,6 +8,9 @@ A clean-room Python re-implementation of the [btop++](https://github.com/aristoc
 terminal resource monitor, reverse engineered from the installed binary and its observable behaviour.
 It uses only the Python standard library (plus `ctypes` for NVIDIA NVML).
 
+Prefer a native executable? The [Rust port](rust/) runs independently of Python. Build once with
+`cargo build --release --locked --manifest-path rust/Cargo.toml`, then run `./rust/target/release/pybtop-rs`.
+
 See [docs/REVERSE_ENGINEERING.md](docs/REVERSE_ENGINEERING.md) for how the behaviour was derived,
 what was verified, and what is not reproduced.
 
@@ -34,7 +37,7 @@ Command-line flags, error messages and exit codes follow btop 1.3.0 (`-h`, `-v`,
 | Key | Action |
 |---|---|
 | `q`, `Ctrl+C` | Quit |
-| `h`, `?`, `F1` | Help (2 pages; `↓` / `↑` to page) |
+| `h`, `?`, `F1` | Help (arrows, PgUp/PgDn or wheel to page) |
 | `o`, `F2` | Options (`↑ ↓` select, `←` `→` / Enter change, `Esc` close) |
 | `Esc`, `m` | Menu (Options / Help / Quit) |
 | `1`–`4` | Toggle CPU / MEM / NET / PROC boxes |
@@ -43,11 +46,13 @@ Command-line flags, error messages and exit codes follow btop 1.3.0 (`-h`, `-v`,
 | `p` / `P` | Cycle presets forwards / backwards |
 | `+` / `-` | Update interval ±100 ms |
 | `↑ ↓ PgUp PgDn Home End` | Move in the process list |
-| `←` `→` | Previous / next sort column |
+| `←` `→` | Previous / next sort column in list view, or click a column heading; click again to reverse |
 | `r` | Reverse sort |
 | `e` | Tree view (`Space` or `+` / `-` expand and collapse the selected node) |
 | `c` | Per-core process CPU% |
-| `f` or `/` | Filter (Enter applies, Esc cancels; `Delete` clears) |
+| `%` | Switch process memory between bytes and percentage |
+| `f` or `/` | Live filter by name, command, PID or user. Enter applies, Esc restores the previous filter and selection, Delete clears an applied filter. |
+| While filtering | `←` `→` Home End move the cursor, Backspace/Delete edit, Ctrl+U clears the input |
 | `b` / `n` | Previous / next network interface |
 | `a`, `y`, `z` | Net auto-scale, synced scale, reset totals |
 | Enter | Toggle the process detail panel for the selected process |
@@ -102,7 +107,7 @@ python3 -m pytest -q tests
 - Battery and ZFS support were checked only against fake sysfs and fixture text: the reference machine has no battery or ZFS. ZFS pool I/O counters (`objset` kstats) are not read, so ZFS disks show no I/O graph.
 - The disk I/O badge on the MEM top border is not drawn at 160x50, and with `proc_left` one disk label cell in MEM can be off.
 - The process detail panel's memory value is RSS from `stat`; btop reads smaps. Tree corner glyphs are not reproduced.
-- Column-header clicks are not mapped (btop 1.3.0 has no such mapping); sorting uses the `<` / `>` arrows.
+- Clickable column headings, live search and compact help extend the btop 1.3.0 interface. Clicking CPU selects current CPU usage (`cpu direct`); the default `cpu lazy` sort is available via the sort arrows.
 - `log_level` is not implemented; a SIGTERM or SIGKILL exit skips the final log line and config save.
 - `cpu lazy` sorting follows btop's source: processes are ordered by lifetime CPU and re-sorted every refresh, not only on the top process's cycle.
 - The menu labels and the confirmation dialogs for `t`/`k`/`s` are this project's own design: btop's menu labels and dialogs were not observable.

@@ -85,6 +85,48 @@ def test_start_ticks_reader_uses_the_proc_root_and_reports_missing_pids(tmp_path
     assert processes.read_start_ticks(78, str(tmp_path)) is None
 
 
+def _write_process(root, pid, start_ticks, utime=0):
+    path = root / str(pid)
+    path.mkdir(exist_ok=True)
+    (path / "stat").write_text(f"{pid} (job) S 1 77 77 0 -1 0 0 0 0 0 {utime} 0 0 0 20 0 1 0 {start_ticks} 0 0\n")
+    return path
+
+
+def test_sampler_resolves_each_owner_once_per_refresh_but_rereads_commands(tmp_path, monkeypatch):
+    monkeypatch.setattr(processes, "PROC", str(tmp_path))
+    calls = []
+
+    def lookup(uid):
+        calls.append(uid)
+        return f"owner{len(calls)}"
+
+    monkeypatch.setattr(processes, "user_name", lookup)
+    command = _write_process(tmp_path, 77, 100) / "cmdline"
+    command.write_bytes(b"old\0")
+    _write_process(tmp_path, 78, 200)
+    sampler = processes.ProcessSampler(1024)
+    first = {p.pid: p for p in sampler.sample()}
+    assert first[77].user == first[78].user == "owner1"
+    assert first[77].command == "old"
+
+    command.write_bytes(b"new\0arg\0")
+    second = {p.pid: p for p in sampler.sample()}
+    assert second[77].user == second[78].user == "owner2"
+    assert second[77].command == "new arg"
+    assert calls == [tmp_path.stat().st_uid] * 2
+
+
+def test_sampler_resets_cpu_delta_when_pid_is_reused(tmp_path, monkeypatch):
+    monkeypatch.setattr(processes, "PROC", str(tmp_path))
+    sampler = processes.ProcessSampler(1024)
+    _write_process(tmp_path, 77, 100, utime=1)
+    sampler.sample(per_core=True, now=1)
+    _write_process(tmp_path, 77, 200, utime=10)
+    assert sampler.sample(per_core=True, now=2)[0].cpu_percent == 0.0
+    _write_process(tmp_path, 77, 200, utime=10 + processes.CLK_TCK)
+    assert sampler.sample(per_core=True, now=4)[0].cpu_percent == 50.0
+
+
 def test_open_pidfd_names_live_processes_and_reports_exited_ones():
     fd = processes.open_pidfd(os.getpid())
     os.close(fd)
@@ -111,6 +153,19 @@ def _proc(pid: int, cpu: float = 0.0, cumulative: float = 0.0) -> processes.Proc
                                  start_ticks=0, rss_bytes=0, cpu_percent=cpu)
     info.cpu_cumulative = cumulative
     return info
+
+
+def test_process_filter_matches_username_and_pid_substrings_and_respects_hidden_threads():
+    proc = _proc(1234)
+    proc.name = "worker"
+    proc.user = "AnnSmith"
+    kernel = _proc(2345)
+    kernel.user = "AnnSmith"
+    kernel.kernel_thread = True
+    procs = [proc, kernel]
+    assert processes.filter_processes(procs, "nNsM", hide_kernel=True) == [proc]
+    assert processes.filter_processes(procs, "23", hide_kernel=True) == [proc]
+    assert processes.filter_processes(procs, "34") == procs
 
 
 def test_cpu_lazy_orders_by_lifetime_cpu_while_cpu_direct_uses_current_cpu():

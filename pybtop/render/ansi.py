@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 from ..textsafe import printable
 
@@ -89,7 +90,7 @@ def gradient_color(stops: list[Color], percent: float) -> Color:
     return lerp_color(stops[1], stops[2], (t - 0.5) * 2)
 
 
-@dataclass
+@dataclass(slots=True)
 class Cell:
     char: str = " "
     fg: Color = None
@@ -111,38 +112,59 @@ class Canvas:
         A None background keeps whatever background the cell already has, so text drawn over a
         filled row or a themed main background stays on that background.
         """
-        if not (0 <= row < self.height):
+        if not (0 <= row < self.height) or col >= self.width:
             return
-        text = printable(text)
-        for i, ch in enumerate(text):
-            x = col + i
-            if x < 0:
-                continue
-            if x >= self.width:
-                break
-            cell_bg = bg if bg is not None else self.cells[row][x].bg
-            self.cells[row][x] = Cell(ch, fg, cell_bg, bold)
+        line = self.cells[row]
+        if col < 0:
+            text, col = text[-col:], 0
+        for x, ch in enumerate(printable(text[:self.width - col]), col):
+            cell = line[x]
+            cell.char, cell.fg, cell.bold = ch, fg, bold
+            if bg is not None:
+                cell.bg = bg
 
     def fill_rect(self, row: int, col: int, height: int, width: int, bg: Color) -> None:
         for r in range(row, min(row + height, self.height)):
+            line = self.cells[r]
             for c in range(col, min(col + width, self.width)):
-                cell = self.cells[r][c]
-                self.cells[r][c] = Cell(cell.char, cell.fg, bg, cell.bold)
+                line[c].bg = bg
 
     def render(self, low_color: bool = False) -> str:
         """Full-screen frame as one string (cursor home, then each row, no trailing newline)."""
-        out: list[str] = ["\x1b[H"]
-        for r, row in enumerate(self.cells):
-            out.append(move(r + 1, 1))
-            last_style: tuple = ("__init__",)
-            for cell in row:
-                style = (cell.fg, cell.bg, cell.bold)
-                if style != last_style:
-                    out.append(_style_sequence(cell, low_color))
-                    last_style = style
-                out.append(cell.char)
-            out.append(RESET)
+        return FrameRenderer().render(self, low_color)
+
+
+class FrameRenderer:
+    """Emit full frames on first use, resize or colour-depth change, then only changed rows."""
+
+    def __init__(self) -> None:
+        self._mode: tuple[int, int, bool] | None = None
+        self._rows: list[str] = []
+
+    def render(self, canvas: Canvas, low_color: bool = False) -> str:
+        mode = (canvas.width, canvas.height, low_color)
+        full = mode != self._mode
+        out = ["\x1b[H"] if full else []
+        # Serialized rows are snapshots even if callers reuse and mutate the same canvas.
+        rows = [_render_row(row, low_color) for row in canvas.cells]
+        for r, row in enumerate(rows):
+            if full or row != self._rows[r]:
+                out.append(move(r + 1, 1))
+                out.append(row)
+        self._mode, self._rows = mode, rows
         return "".join(out)
+
+
+def _render_row(row: list[Cell], low_color: bool) -> str:
+    out: list[str] = []
+    last = None
+    for cell in row:
+        if last is None or cell.fg != last.fg or cell.bg != last.bg or cell.bold != last.bold:
+            out.append(_style_sequence(cell.fg, cell.bg, cell.bold, low_color))
+            last = cell
+        out.append(cell.char)
+    out.append(RESET)
+    return "".join(out)
 
 
 def rgb_to_256(rgb: tuple[int, int, int]) -> int:
@@ -151,14 +173,15 @@ def rgb_to_256(rgb: tuple[int, int, int]) -> int:
     return 16 + 36 * r + 6 * g + b
 
 
-def _style_sequence(cell: Cell, low_color: bool = False) -> str:
+@lru_cache(maxsize=2048)
+def _style_sequence(fg: Color, bg: Color, bold: bool, low_color: bool) -> str:
     parts = [RESET]
-    if cell.bold:
+    if bold:
         parts.append("\x1b[1m")
-    if cell.fg is not None:
-        parts.append(_color_sequence(cell.fg, False, low_color))
-    if cell.bg is not None:
-        parts.append(_color_sequence(cell.bg, True, low_color))
+    if fg is not None:
+        parts.append(_color_sequence(fg, False, low_color))
+    if bg is not None:
+        parts.append(_color_sequence(bg, True, low_color))
     return "".join(parts)
 
 

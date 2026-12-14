@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 from dataclasses import dataclass
 
 # CSI / SS3 sequences seen from xterm-compatible terminals.
@@ -23,7 +24,7 @@ _CONTROL = {
     "\r": "enter", "\n": "enter",
     "\x7f": "backspace", "\x08": "backspace",
     "\t": "tab", " ": "space",
-    "\x03": "ctrl+c", "\x1a": "ctrl+z",
+    "\x03": "ctrl+c", "\x15": "ctrl+u", "\x1a": "ctrl+z",
 }
 
 # Mouse button codes from SGR (mode 1006) reports that pybtop acts on, as btop 1.3.0 does.
@@ -46,10 +47,16 @@ class KeyDecoder:
     """
 
     def __init__(self) -> None:
+        self._utf8 = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._pending = ""
 
+    @property
+    def pending_escape(self) -> bool:
+        """Whether a lone ESC or unfinished escape sequence is awaiting a timeout."""
+        return bool(self._pending)
+
     def feed(self, data: bytes) -> list[str | MouseEvent]:
-        self._pending += data.decode("utf-8", errors="replace")
+        self._pending += self._utf8.decode(data)
         keys: list[str | MouseEvent] = []
         buf = self._pending
         i = 0
@@ -73,10 +80,13 @@ class KeyDecoder:
                     keys.append(_SEQUENCES[match])
                     i += len(match)
                     continue
-                if i + 1 == len(buf) or (buf[i + 1] in "[O" and not _complete_csi(buf, i)):
-                    break  # wait for more bytes
-                if buf[i + 1] == "[":
-                    i = _csi_end(buf, i)  # drop an unrecognized but complete sequence
+                if i + 1 == len(buf):
+                    break
+                if buf[i + 1] in "[O":
+                    end = _sequence_end(buf, i)
+                    if end is None:
+                        break
+                    i = end  # drop an unrecognized but complete CSI/SS3 sequence
                     continue
                 keys.append("esc")
                 i += 1
@@ -89,15 +99,7 @@ class KeyDecoder:
     def flush(self) -> list[str | MouseEvent]:
         """Resolve a lone ESC after the input timeout. A partial CSI/SS3 sequence is dropped, not replayed as keys."""
         pending, self._pending = self._pending, ""
-        if not pending:
-            return []
-        if pending == "\x1b":
-            return ["esc"]
-        if pending.startswith("\x1b["):
-            return []
-        if pending.startswith("\x1b"):
-            return ["esc"] + [_CONTROL.get(c, c) for c in pending[1:]]
-        return [_CONTROL.get(c, c) for c in pending]
+        return ["esc"] if pending == "\x1b" else []
 
 
 def _sgr_stop(buf: str, start: int) -> int | None:
@@ -127,17 +129,10 @@ def _mouse_event(params: str, final: str) -> MouseEvent | None:
     return MouseEvent(kinds[button], col, row)
 
 
-def _csi_end(buf: str, start: int) -> int:
-    """Index just past the final byte of the CSI sequence starting at `start` (or len(buf))."""
+def _sequence_end(buf: str, start: int) -> int | None:
+    """Index just past a CSI or SS3 final byte, or None for an incomplete sequence."""
     for j in range(start + 2, len(buf)):
         if "@" <= buf[j] <= "~":
             return j + 1
-    return len(buf)
-
-
-def _complete_csi(buf: str, start: int) -> bool:
-    """True if buf[start:] already holds a final byte of a CSI sequence (ends with @-~)."""
-    if buf[start + 1] != "[":
-        return False
-    return _csi_end(buf, start) <= len(buf) and any("@" <= c <= "~" for c in buf[start + 2 :])
+    return None
 

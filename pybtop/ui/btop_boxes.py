@@ -378,6 +378,22 @@ def draw_net(app: "App", pen: Pen, width: int, height: int, y: int, x: int) -> N
 DETAIL_ROWS = 8  # rows the detail panel takes at the top of the PROC box (btop's Proc::y + 8)
 
 
+def _proc_header(app: "App", pen: Pen, key: str, label: str, width: int, *, right: bool = False) -> None:
+    """Map only the label, then advance by the same field and separator as a process row."""
+    pal = app.palette
+    active_key = "cpu direct" if app.proc_sort == "cpu lazy" else app.proc_sort
+    active = not app.proc_tree and key == active_key
+    if active:
+        descending = key in ("threads", "memory", "cpu direct")
+        arrow = DOWN_ARROW if descending != app.proc_reversed else UP_ARROW
+        label = label[:-1] + arrow if label.endswith(":") else arrow + label
+    if not app.proc_tree:
+        offset = width - len(label) if right else 0
+        app.map_mouse("sort:" + key, pen.y, pen.x + offset, 1, len(label))
+    align = rjust if right else ljust
+    pen.write(align(label, width) + " ", fg=pal.hi_fg if active else pal.title, bold=True)
+
+
 def draw_proc(app: "App", pen: Pen, width: int, height: int, x: int, y: int) -> None:
     pal = app.palette
     box = pal.box("proc")
@@ -397,20 +413,27 @@ def draw_proc(app: "App", pen: Pen, width: int, height: int, x: int, y: int) -> 
     _list_controls(app, pen, x, top, width)
 
     pen.to(top + 1, x + 1)
-    pen.write(rjust("Pid:", 8) + " ", fg=pal.title, bold=True)
-    pen.write(ljust("Program:", prog_size) + " ", fg=pal.title, bold=True)
+    _proc_header(app, pen, "pid", "Pid:", 8, right=True)
+    program = "Tree:" if app.proc_tree else ("Program:" if prog_size >= 8 else "Prog:")
+    _proc_header(app, pen, "program", program, prog_size)
     if cmd_size > 0:
-        pen.write(ljust("Command:", cmd_size) + " ", fg=pal.title, bold=True)
-    if app.proc_tree:
-        pen.write(ljust("Tree:", 1) + " ", fg=pal.title, bold=True)
+        _proc_header(app, pen, "arguments", "Command:", cmd_size)
     if thread_size > 0:
-        pen.l(4)
-        pen.write("Threads: ", fg=pal.title, bold=True)
-    pen.write(ljust("User:", user_size) + " ", fg=pal.title, bold=True)
-    pen.write(rjust("MemB", 5) + " ", fg=pal.title, bold=True)
-    pen.write(rjust("Cpu%", 10), fg=pal.title, bold=True)
+        _proc_header(app, pen, "threads", "Thr:", thread_size, right=True)
+    _proc_header(app, pen, "user", "User:", user_size)
+    memory = "MemB" if app.cfg.get_bool("proc_mem_bytes") else "Mem%"
+    _proc_header(app, pen, "memory", memory, 5, right=True)
+    _proc_header(app, pen, "cpu direct", "Cpu%", 10, right=True)
 
     visible = app.visible_process_rows(select_max)
+    if not app.procs and select_max > 0:
+        query = app.filter_buffer if app.filter_editing else app.filter_text
+        message = "No processes"
+        if query:
+            message = "No matches · Ctrl+U to clear" if app.filter_editing else "No matches · Delete to clear"
+        pen.to(top + 2, x + 1)
+        pen.write(cjust(message, width - 2), fg=pal.title, bold=False)
+    show_bytes = app.cfg.get_bool("proc_mem_bytes")
     for lc, (proc, depth) in enumerate(visible):
         row = top + 2 + lc
         selected = app.selected_index == app.proc_scroll + lc
@@ -429,7 +452,8 @@ def draw_proc(app: "App", pen: Pen, width: int, height: int, x: int, y: int) -> 
             pen.write(rjust(_threads_text(proc.threads), thread_size) + " ", fg=fg, bold=selected)
         user = proc.user if len(proc.user) <= user_size else proc.user[: user_size - 1] + "+"
         pen.write(ljust(user, user_size) + " ", fg=fg, bold=selected)
-        pen.write(rjust(floating_humanizer(proc.rss_bytes, shorten=True), 5) + " ", fg=fg, bold=selected)
+        mem = floating_humanizer(proc.rss_bytes, shorten=True) if show_bytes else f"{proc.mem_percent:.1f}"
+        pen.write(rjust(mem, 5) + " ", fg=fg, bold=selected)
         pen.write(GRAPH_BG * 5, fg=pal.inactive_fg)
         pen.l(5)
         hist = list(app.proc_hist.get(proc.pid, []))
@@ -449,11 +473,30 @@ def _list_controls(app: "App", pen: Pen, x: int, y: int, width: int) -> None:
     box = pal.box("proc")
     pen.to(y, x + 9)
     pen.write("┐", fg=box)
+    if app.filter_editing:
+        pen.write("Filter: ", fg=pal.hi_fg, bold=True)
+        room = width - 20
+        pos = app.filter_cursor
+        start = max(0, pos - room + 1)
+        buf = app.filter_buffer
+        pen.write(buf[start:pos], fg=pal.title)
+        pen.write("▏", fg=pal.hi_fg)
+        pen.write(buf[pos:][:room - (pos - start) - 1], fg=pal.title)
+        pen.write("┌", fg=box)
+        return
+
+    sort_len = len(app.proc_sort)
+    sort_pos = x + width - sort_len - 8
+    controls = 25 if width > 55 + sort_len else 15 if width > 45 + sort_len else 6 if width > 35 + sort_len else 0
     filter_start = pen.x
     pen.write("f", fg=pal.hi_fg, bold=True)
     if app.filter_text:
-        pen.write(f" {app.filter_text}", fg=pal.title, bold=True)
-        app.map_mouse("f", y, filter_start, 1, len(app.filter_text) + 2)
+        room = sort_pos - controls - filter_start - 7
+        query = app.filter_text
+        if len(query) > room:
+            query = query[:room - 1] + "…"
+        pen.write(f" {query}", fg=pal.title, bold=True)
+        app.map_mouse("f", y, filter_start, 1, len(query) + 2)
         pen.write(" ", fg=pal.hi_fg)
         app.map_mouse("delete", y, pen.x, 1, 3)
         pen.write("del", fg=pal.hi_fg)
@@ -462,9 +505,7 @@ def _list_controls(app: "App", pen: Pen, x: int, y: int, width: int) -> None:
         app.map_mouse("f", y, filter_start, 1, 6)
     pen.write("┌", fg=box)
 
-    sort_len = len(app.proc_sort)
-    sort_pos = x + width - sort_len - 8
-    if width > 55 + sort_len:
+    if controls >= 25:
         pen.to(y, sort_pos - 25)
         pen.write("┐", fg=box)
         start = pen.x
@@ -473,7 +514,7 @@ def _list_controls(app: "App", pen: Pen, x: int, y: int, width: int) -> None:
         pen.write("ore", fg=pal.title, bold=True)
         app.map_mouse("c", y, start, 1, 8)
         pen.write("┌", fg=box)
-    if width > 45 + sort_len:
+    if controls >= 15:
         pen.to(y, sort_pos - 15)
         pen.write("┐", fg=box)
         start = pen.x
@@ -481,7 +522,7 @@ def _list_controls(app: "App", pen: Pen, x: int, y: int, width: int) -> None:
         pen.write("everse", fg=pal.title, bold=True)
         app.map_mouse("r", y, start, 1, 7)
         pen.write("┌", fg=box)
-    if width > 35 + sort_len:
+    if controls >= 6:
         pen.to(y, sort_pos - 6)
         pen.write("┐", fg=box)
         start = pen.x
@@ -505,6 +546,11 @@ def _bottom_controls(app: "App", pen: Pen, x: int, fy: int, width: int) -> None:
     box = pal.box("proc")
     has_procs = bool(app.procs)
     pen.to(fy, x + 1)
+    if app.filter_editing:
+        pen.write(TITLE_LEFT_DOWN, fg=box)
+        pen.write("Enter apply · Esc cancel · Ctrl+U clear", fg=pal.hi_fg, bold=True)
+        pen.write(TITLE_RIGHT_DOWN, fg=box)
+        return
     pen.write(TITLE_LEFT_DOWN, fg=box)
     pen.write(UP_ARROW, fg=pal.hi_fg, bold=True)
     pen.write(" select ", fg=pal.title, bold=False)
@@ -541,7 +587,7 @@ def _bottom_controls(app: "App", pen: Pen, x: int, fy: int, width: int) -> None:
         app.map_mouse("s", fy, start, 1, 7)
     pen.write(TITLE_RIGHT_DOWN, fg=box)
 
-    location = f"{app.selected_index if app.procs else 0}/{len(app.procs)}"
+    location = f"{app.selected_index + 1 if app.procs else 0}/{len(app.procs)}"
     pen.to(fy, x + width - 3 - max(9, len(location)))
     pen.write(H_LINE * max(0, 9 - len(location)), fg=box)
     pen.write(TITLE_LEFT_DOWN, fg=box)

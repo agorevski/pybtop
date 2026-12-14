@@ -25,7 +25,7 @@ from .defaults import DEFAULTS
 from .fmt import elapsed_text, floating_humanizer
 from .keys import KeyDecoder, MouseEvent
 from .presets import Preset, PresetError, parse_preset_string, select_preset
-from .render.ansi import Canvas
+from .render.ansi import Canvas, FrameRenderer
 from .theme import Theme, available_themes, load_theme, tty_theme
 from .ui import layout
 from .ui import overlays as ov
@@ -174,6 +174,8 @@ class App:
         self.filter_text = ""
         self.filter_buffer = ""
         self.filter_editing = False
+        self.filter_cursor = 0
+        self.filter_origin: tuple[int | None, int, int] = (None, 0, 0)
 
         # Overlays and prompts.
         self.overlay: str | None = None
@@ -337,8 +339,9 @@ class App:
         procs = all_procs
         if self.cfg.get_bool("proc_filter_kernel"):
             procs = [p for p in procs if not p.kernel_thread]
-        if self.filter_text:
-            procs = proc_c.filter_processes(procs, self.filter_text, hide_kernel=False)
+        query = self.filter_buffer if self.filter_editing else self.filter_text
+        if query:
+            procs = proc_c.filter_processes(procs, query)
         self.proc_depths = {}
         if self.proc_tree:
             ordered = proc_c.tree_order(procs, self.collapsed)
@@ -522,19 +525,25 @@ class App:
         elif key == "r":
             self.proc_reversed = not self.proc_reversed
             self.cfg["proc_reversed"] = self.proc_reversed
-            self._rebuild_process_list(self.procs)
+            self._rebuild_process_list(self._all_procs)
         elif key == "e":
             self.proc_tree = not self.proc_tree
             self.cfg["proc_tree"] = self.proc_tree
-            self._rebuild_process_list(self.procs)
+            self._rebuild_process_list(self._all_procs)
         elif key == "c":
             self.cfg["proc_per_core"] = not self.cfg.get_bool("proc_per_core")
         elif key == "%":
             self.cfg["proc_mem_bytes"] = not self.cfg.get_bool("proc_mem_bytes")
         elif key in ("f", "/"):
+            if "proc" not in self.shown:
+                self._flash("Press 4 to show processes before filtering")
+                return
             self.filter_editing, self.filter_buffer = True, self.filter_text
+            self.filter_cursor = len(self.filter_text)
+            self.filter_origin = self.selected_pid, self.selected_index, self.proc_scroll
         elif key == "delete":
             self.filter_text = ""
+            self._rebuild_process_list(self._all_procs)
         elif key in ("b", "n"):
             self._cycle_interface(-1 if key == "b" else 1)
         elif key == "a":
@@ -556,9 +565,9 @@ class App:
     def _key_help(self, key: str) -> None:
         if key in ("esc", "q", "h", "?", "f1"):
             self.overlay = None
-        elif key == "down":
+        elif key in ("down", "right", "pgdn"):
             self.help_page = min(self.help_page + 1, len(ov.HELP_PAGES) - 1)
-        elif key == "up":
+        elif key in ("up", "left", "pgup"):
             self.help_page = max(self.help_page - 1, 0)
 
     def _key_options(self, key: str) -> None:
@@ -588,6 +597,12 @@ class App:
         elif kind == "int":
             self.cfg[key] = clamp_update_ms(current + step * 100)
             self.update_ms = self.cfg[key]
+        if key in ("proc_tree", "proc_reversed"):
+            self.proc_tree = self.cfg.get_bool("proc_tree")
+            self.proc_reversed = self.cfg.get_bool("proc_reversed")
+            self._rebuild_process_list(self._all_procs)
+        elif key == "show_disks":
+            self.show_disks = self.cfg.get_bool(key)
         self._refresh_settings()
 
     def _refresh_settings(self) -> None:
@@ -614,16 +629,34 @@ class App:
                 self.running = False
 
     def _key_filter(self, key: str) -> None:
+        buf, pos = self.filter_buffer, self.filter_cursor
         if key == "enter":
-            self.filter_text = self.filter_buffer
+            self.filter_text = buf
             self.filter_editing = False
+            return
         elif key == "esc":
             self.filter_editing = False
-        elif key == "backspace":
-            self.filter_buffer = self.filter_buffer[:-1]
-        elif len(key) == 1 and key.isprintable():
-            self.filter_buffer += key
-        self._rebuild_process_list(self._all_procs)
+            self.selected_pid, self.selected_index, self.proc_scroll = self.filter_origin
+        elif key == "left":
+            self.filter_cursor = max(0, pos - 1)
+        elif key == "right":
+            self.filter_cursor = min(len(buf), pos + 1)
+        elif key == "home":
+            self.filter_cursor = 0
+        elif key == "end":
+            self.filter_cursor = len(buf)
+        elif key == "ctrl+u":
+            self.filter_buffer, self.filter_cursor = "", 0
+        elif key == "backspace" and pos:
+            self.filter_buffer = buf[:pos - 1] + buf[pos:]
+            self.filter_cursor -= 1
+        elif key == "delete":
+            self.filter_buffer = buf[:pos] + buf[pos + 1:]
+        elif key == "space" or (len(key) == 1 and key.isprintable()):
+            self.filter_buffer = buf[:pos] + (" " if key == "space" else key) + buf[pos:]
+            self.filter_cursor += 1
+        if not self.filter_editing or self.filter_buffer != buf:
+            self._rebuild_process_list(self._all_procs)
 
     def _key_confirm(self, key: str) -> None:
         action, pid, name, start_ticks = self.confirm  # type: ignore[misc]
@@ -709,9 +742,15 @@ class App:
     def _cycle_sort(self, step: int) -> None:
         current = self.proc_sort if self.proc_sort in SORT_CYCLE else "cpu lazy"
         nxt = SORT_CYCLE[(SORT_CYCLE.index(current) + step) % len(SORT_CYCLE)]
-        self.proc_sort = nxt
-        self.cfg["proc_sorting"] = nxt
-        self._rebuild_process_list(self.procs)
+        self._set_sort(nxt, self.proc_reversed)
+
+    def _set_sort(self, key: str, reverse: bool) -> None:
+        if self.proc_tree:
+            self._flash("Tree view groups by parent. Press e to sort by column.")
+            return
+        self.proc_sort = self.cfg["proc_sorting"] = key
+        self.proc_reversed = self.cfg["proc_reversed"] = reverse
+        self._rebuild_process_list(self._all_procs)
 
     def _move_selection(self, delta: int) -> None:
         self._set_selection(self.selected_index + delta)
@@ -823,6 +862,9 @@ class App:
             return
         target = self._mouse_target(ev)
         if target is not None:
+            if target.startswith("sort:"):
+                column = target.removeprefix("sort:")
+                return self._set_sort(column, column == self.proc_sort and not self.proc_reversed)
             return self.handle_key(target)
         if self.proc_area is not None and self._in_proc_list(ev):
             self._click_proc_list(ev)
@@ -839,7 +881,7 @@ class App:
                 mouse_y = ev.row - top - 2
                 self._scroll_to(math.floor(mouse_y * (len(self.procs) - rows - 2) / (rows - 2) + 0.5))
             return
-        offset = ev.row - top - 2  # the header row (offset -1) does nothing
+        offset = ev.row - top - 2
         index = self.proc_scroll + offset
         if offset < 0 or offset >= rows or index >= len(self.procs):
             return
@@ -885,7 +927,11 @@ class App:
 
     # ----- rendering -------------------------------------------------------------------------
 
-    def render(self, width: int, height: int) -> str:
+    def render(self, width: int, height: int, renderer: FrameRenderer | None = None) -> str:
+        canvas = self._draw(width, height)
+        return (renderer or FrameRenderer()).render(canvas, self.low_color)
+
+    def _draw(self, width: int, height: int) -> Canvas:
         canvas = Canvas(width, height)
         pal = self.palette
         self.mouse_map = []
@@ -894,7 +940,7 @@ class App:
             canvas.fill_rect(0, 0, height, width, pal.bg)
         if not layout.fits(width, height):
             ov.draw_too_small(canvas, pal, width, height, layout.MIN_WIDTH, layout.MIN_HEIGHT)
-            return canvas.render(self.low_color)
+            return canvas
 
         rects = layout.compute(
             width, height, len(self.gpus), self.shown,
@@ -905,7 +951,8 @@ class App:
                 "1 | Show CPU box", "2 | Show MEM box", "3 | Show NET box", "4 | Show PROC box",
                 "5-0 | Show GPU boxes", "esc | Show menu", "q | Quit",
             ])
-            return canvas.render(self.low_color)
+            if self.overlay is None:
+                return canvas
 
         self.proc_page_rows = self.proc_list_rows(rects["proc"].height) if "proc" in rects else 10
         pen = Pen(canvas)
@@ -938,7 +985,7 @@ class App:
             ov.draw_prompt(canvas, pal, "Send signal", [f"Signal number: {self.signal_buf}_", "enter send  esc cancel"])
         if self.status and time.monotonic() < self.status_until:
             canvas.put(height - 1, 0, self.status[: width], fg=self.palette.title, bold=True)
-        return canvas.render(self.low_color)
+        return canvas
 
     # ----- persistence -----------------------------------------------------------------------
 
@@ -956,26 +1003,21 @@ def run(app: App, config_path: str) -> int:
     old_attrs = termios.tcgetattr(fd)
     out = sys.stdout
     decoder = KeyDecoder()
+    renderer = FrameRenderer()
     tty.setcbreak(fd)
     out.write("\x1b[?1049h\x1b[?25l\x1b[2J" + MOUSE_ON)
     out.flush()
     last_size: tuple[int, int] | None = None
-    next_tick = time.monotonic() + app.update_ms / 1000.0
+    last_tick = time.monotonic()
+    escape_deadline = 0.0
     try:
         while app.running:
             now = time.monotonic()
-            timeout = max(0.0, min(next_tick - now, 0.25))
-            ready, _, _ = select.select([fd], [], [], timeout)
-            if ready:
-                keys = decoder.feed(os.read(fd, 1024))
-                for key in keys:
-                    app.handle_key(key)
-                    if not app.running:
-                        break
-            else:
-                for key in decoder.flush():
-                    app.handle_key(key)
-            if time.monotonic() >= next_tick:
+            if app.status and now >= app.status_until:
+                app.status = ""
+                app.dirty = True
+            paused = app.overlay is not None and not app.cfg.get_bool("background_update")
+            if not paused and now >= last_tick + app.update_ms / 1000.0:
                 started = time.perf_counter()
                 try:
                     app.sample()
@@ -983,16 +1025,38 @@ def run(app: App, config_path: str) -> int:
                     log.error(f"Sampling failed: {exc!r}")
                     raise
                 log.debug(f"Collect took {(time.perf_counter() - started) * 1e6:.0f} us")
-                next_tick = time.monotonic() + app.update_ms / 1000.0
+                last_tick = time.monotonic()
             size = os.get_terminal_size(fd)
             if size != last_size or app.dirty:
                 last_size = size
                 app.dirty = False
-                out.write(app.render(size.columns, size.lines))
-                out.flush()
-            if app.status and time.monotonic() >= app.status_until:
-                app.status = ""
-                app.dirty = True
+                frame = app.render(size.columns, size.lines, renderer)
+                if frame:
+                    out.write(frame)
+                    out.flush()
+            now = time.monotonic()
+            deadline = now + 0.25
+            if not paused:
+                deadline = min(deadline, last_tick + app.update_ms / 1000.0)
+            if decoder.pending_escape:
+                deadline = min(deadline, escape_deadline)
+            ready, _, _ = select.select([fd], [], [], max(0.0, deadline - now))
+            if ready:
+                data = os.read(fd, 1024)
+                if not data:
+                    break
+                keys = decoder.feed(data)
+                escape_deadline = time.monotonic() + 0.04
+            elif decoder.pending_escape and time.monotonic() >= escape_deadline:
+                keys = decoder.flush()
+            else:
+                continue
+            for key in keys:
+                app.handle_key(key)
+                if not app.running:
+                    break
+    except KeyboardInterrupt:
+        pass
     finally:
         out.write(MOUSE_OFF + "\x1b[0m\x1b[?25h\x1b[?1049l")
         out.flush()
