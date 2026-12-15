@@ -1,7 +1,7 @@
 # pybtop-rs
 
-A native Linux port of pybtop. No Python interpreter, external monitoring commands, or NVIDIA
-development headers are required. Use a UTF-8 terminal at least 80 columns by 24 rows.
+A native Linux and macOS port of pybtop. No Python interpreter, external monitoring commands, or
+NVIDIA development headers are required. Use a UTF-8 terminal at least 80 columns by 24 rows.
 
 ## Build once, run directly
 
@@ -54,8 +54,22 @@ Rate counters need two samples. If a collector falls behind, only one more refre
 The numbered panel titles and border controls are clickable. The CPU border holds the menu,
 preset, clock and refresh interval. GPU readings share the CPU panel. Click process headings
 to sort, or click a selected row to inspect it. Use the mouse wheel to navigate.
-Signal delivery requires Linux `pidfd` support;
-the process start time is checked before delivery to avoid targeting a reused PID.
+On Linux, signal delivery requires `pidfd` support; the process start time is checked after
+pinning the process, so a reused PID is never targeted. macOS has no pidfd: the start time is
+checked immediately before `kill()`, which leaves a very small reuse window.
+
+## macOS
+
+The same binary builds natively on macOS (Intel and Apple silicon) from the same commands. Data
+comes from public system interfaces (Mach host statistics, sysctl, libproc, `getfsstat` and the
+routing table) rather than `/proc`. Memory "used" follows Activity Monitor (app + wired +
+compressed). Some readings are not available yet because they need IOKit:
+
+- disk read/write rates and activity, CPU temperature and battery state are not shown;
+- CPU frequency is shown on Intel Macs only;
+- processes owned by other users are listed, but their CPU, memory, thread counts and
+  arguments are only readable when running as root;
+- NVIDIA GPU monitoring is Linux-only.
 
 ## Settings and differences
 

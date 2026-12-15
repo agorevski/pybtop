@@ -1,24 +1,30 @@
 use crate::model::{Disk, Network, System};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::{CStr, CString};
-use std::fs;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::{Path, PathBuf};
 use std::time::Instant;
+#[cfg(target_os = "linux")]
+use std::{
+    collections::HashSet,
+    ffi::CString,
+    fs,
+    path::{Path, PathBuf},
+};
 
-#[derive(Default)]
-pub struct SystemSampler {
-    cpu: BTreeMap<Option<u32>, CpuTime>,
-    disks: HashMap<String, BlockIo>,
-    networks: Counters,
-    last: Option<Instant>,
-}
+#[cfg(target_os = "macos")]
+use crate::macos as platform;
 
-impl SystemSampler {
-    pub fn sample(&mut self) -> System {
-        let mut system = System::default();
-        self.cpu_usage(&read("/proc/stat"), &mut system);
-        cpu_info(&read("/proc/cpuinfo"), &mut system);
+/// Linux reads everything from procfs and sysfs.
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+
+    pub fn cpu_times() -> Vec<(Option<u32>, CpuTime)> {
+        stat_times(&read("/proc/stat"))
+    }
+
+    pub fn fill(system: &mut System) {
+        cpu_info(&read("/proc/cpuinfo"), system);
         for (load, value) in system
             .load
             .iter_mut()
@@ -36,18 +42,87 @@ impl SystemSampler {
         memory(
             &read("/proc/meminfo"),
             &read("/proc/spl/kstat/zfs/arcstats"),
-            &mut system,
+            system,
         );
+    }
+
+    pub fn mounts() -> Vec<Mount> {
+        let mut seen = HashSet::new();
+        let mut result = Vec::new();
+        let info = read("/proc/self/mountinfo");
+        for (id, path, source) in info.lines().filter_map(local_mount) {
+            if seen.contains(source) {
+                continue;
+            }
+            let Some((total, used)) = disk_space(&path) else {
+                continue;
+            };
+            seen.insert(source);
+            let io = block_io(&read(format!("/sys/dev/block/{id}/stat"))).or_else(|| {
+                // Btrfs subvolumes can have anonymous device numbers in mountinfo.
+                let name = source.strip_prefix("/dev/")?;
+                if name.contains('/') {
+                    return None;
+                }
+                block_io(&read(format!("/sys/class/block/{name}/stat")))
+            });
+            result.push(Mount {
+                source: source.to_owned(),
+                path,
+                total,
+                used,
+                io,
+            });
+        }
+        result
+    }
+
+    pub fn net_counters() -> (Vec<(String, u64, u64)>, Option<String>) {
+        let routes = read("/proc/net/route");
+        (
+            net_dev(&read("/proc/net/dev")),
+            default_route(&routes).map(str::to_owned),
+        )
+    }
+}
+
+/// A mounted local filesystem as reported by the platform collector.
+pub struct Mount {
+    pub source: String,
+    pub path: String,
+    pub total: u64,
+    pub used: u64,
+    pub io: Option<BlockIo>,
+}
+
+pub fn is_loopback(name: &str) -> bool {
+    matches!(name, "lo" | "lo0")
+}
+
+#[derive(Default)]
+pub struct SystemSampler {
+    cpu: BTreeMap<Option<u32>, CpuTime>,
+    disks: HashMap<String, BlockIo>,
+    networks: Counters,
+    last: Option<Instant>,
+}
+
+impl SystemSampler {
+    pub fn sample(&mut self) -> System {
+        let mut system = System::default();
+        self.cpu_usage(platform::cpu_times(), &mut system);
+        platform::fill(&mut system);
 
         let now = Instant::now();
         let elapsed = self
             .last
             .replace(now)
             .map_or(0.0, |last| now.duration_since(last).as_secs_f64());
-        system.disks = disks(&mut self.disks, elapsed);
+        system.disks = disks(platform::mounts(), &mut self.disks, elapsed);
+        let (counters, default) = platform::net_counters();
         system.networks = networks(
-            &read("/proc/net/dev"),
-            &read("/proc/net/route"),
+            counters,
+            default.as_deref(),
             addresses(),
             &mut self.networks,
             elapsed,
@@ -55,13 +130,13 @@ impl SystemSampler {
         system
     }
 
-    fn cpu_usage(&mut self, stat: &str, system: &mut System) {
+    fn cpu_usage(
+        &mut self,
+        times: impl IntoIterator<Item = (Option<u32>, CpuTime)>,
+        system: &mut System,
+    ) {
         let previous = std::mem::take(&mut self.cpu);
-        for line in stat.lines().take_while(|line| line.starts_with("cpu")) {
-            if let Some((id, time)) = cpu_time(line) {
-                self.cpu.insert(id, time);
-            }
-        }
+        self.cpu.extend(times);
         for (id, time) in &self.cpu {
             let percent = previous.get(id).map_or(0.0, |old| {
                 let total = time.total.saturating_sub(old.total);
@@ -77,6 +152,7 @@ impl SystemSampler {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn read(path: impl AsRef<Path>) -> String {
     fs::read(path)
         .map(|data| {
@@ -86,6 +162,7 @@ fn read(path: impl AsRef<Path>) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(target_os = "linux")]
 fn entries(dir: impl AsRef<Path>) -> Vec<PathBuf> {
     let mut paths: Vec<_> = fs::read_dir(dir)
         .into_iter()
@@ -111,11 +188,20 @@ fn printable(text: &str) -> String {
         .collect()
 }
 
-struct CpuTime {
-    total: u64,
-    idle: u64,
+pub struct CpuTime {
+    pub total: u64,
+    pub idle: u64,
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn stat_times(stat: &str) -> Vec<(Option<u32>, CpuTime)> {
+    stat.lines()
+        .take_while(|line| line.starts_with("cpu"))
+        .filter_map(cpu_time)
+        .collect()
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn cpu_time(line: &str) -> Option<(Option<u32>, CpuTime)> {
     let mut fields = line.split_ascii_whitespace();
     let label = fields.next()?.strip_prefix("cpu")?;
@@ -140,6 +226,7 @@ fn cpu_time(line: &str) -> Option<(Option<u32>, CpuTime)> {
     Some((id, time))
 }
 
+#[cfg(target_os = "linux")]
 fn cpu_info(info: &str, system: &mut System) {
     for (key, value) in info.lines().filter_map(|line| line.split_once(':')) {
         match key.trim() {
@@ -168,6 +255,7 @@ fn cpu_info(info: &str, system: &mut System) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn temperature() -> Option<f64> {
     let priority = [
         "coretemp",
@@ -216,6 +304,7 @@ fn temperature() -> Option<f64> {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn battery() -> Option<String> {
     let mut ups = None;
     for dir in entries("/sys/class/power_supply") {
@@ -267,6 +356,7 @@ fn battery() -> Option<String> {
     ups
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn memory(info: &str, arc: &str, system: &mut System) {
     let mut free = 0;
     let mut available = None;
@@ -326,6 +416,7 @@ fn rates(now: (u64, u64), old: Option<&(u64, u64)>, elapsed: f64) -> (u64, u64) 
     )
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn local_mount(line: &str) -> Option<(&str, String, &str)> {
     let (mount, device) = line.split_once(" - ")?;
     let mut fields = mount.split_ascii_whitespace();
@@ -355,6 +446,7 @@ fn local_mount(line: &str) -> Option<(&str, String, &str)> {
     Some((id, path, source))
 }
 
+#[cfg(target_os = "linux")]
 fn disk_space(path: &str) -> Option<(u64, u64)> {
     let path = CString::new(path).ok()?;
     let mut stats = std::mem::MaybeUninit::uninit();
@@ -375,11 +467,12 @@ fn disk_space(path: &str) -> Option<(u64, u64)> {
 }
 
 #[derive(Debug, PartialEq)]
-struct BlockIo {
+pub struct BlockIo {
     bytes: (u64, u64),
     busy_ms: u64,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn block_io(stat: &str) -> Option<BlockIo> {
     let mut fields = stat.split_ascii_whitespace();
     // Linux block counters use 512-byte sectors, even on 4 KiB devices.
@@ -392,41 +485,24 @@ fn block_io(stat: &str) -> Option<BlockIo> {
     })
 }
 
-fn disks(counters: &mut HashMap<String, BlockIo>, elapsed: f64) -> Vec<Disk> {
+fn disks(mounts: Vec<Mount>, counters: &mut HashMap<String, BlockIo>, elapsed: f64) -> Vec<Disk> {
     let previous = std::mem::take(counters);
-    let mut seen = HashSet::new();
-    let mut result = Vec::new();
-    let mounts = read("/proc/self/mountinfo");
-    for (id, mount, source) in mounts.lines().filter_map(local_mount) {
-        if seen.contains(source) {
-            continue;
-        }
-        let Some((total, used)) = disk_space(&mount) else {
-            continue;
-        };
-        seen.insert(source);
+    let mut result = Vec::with_capacity(mounts.len());
+    for mount in mounts {
         let mut disk = Disk {
-            mount: printable(&mount),
-            total,
-            used,
+            mount: printable(&mount.path),
+            total: mount.total,
+            used: mount.used,
             ..Disk::default()
         };
-        let io = block_io(&read(format!("/sys/dev/block/{id}/stat"))).or_else(|| {
-            // Btrfs subvolumes can have anonymous device numbers in mountinfo.
-            let name = source.strip_prefix("/dev/")?;
-            if name.contains('/') {
-                return None;
-            }
-            block_io(&read(format!("/sys/class/block/{name}/stat")))
-        });
-        if let Some(io) = io {
-            let prev = previous.get(source);
+        if let Some(io) = mount.io {
+            let prev = previous.get(&mount.source);
             (disk.read_bps, disk.write_bps) = rates(io.bytes, prev.map(|v| &v.bytes), elapsed);
             disk.busy = Some(prev.filter(|_| elapsed > 0.0).map_or(0, |old| {
                 let ms = io.busy_ms.saturating_sub(old.busy_ms);
                 (ms as f64 / (elapsed * 10.0)).round().min(100.0) as u64
             }));
-            counters.insert(source.to_owned(), io);
+            counters.insert(mount.source, io);
         }
         result.push(disk);
     }
@@ -473,40 +549,53 @@ fn addresses() -> HashMap<String, IpAddr> {
     ips
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn default_route(routes: &str) -> Option<&str> {
+    routes.lines().find_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let name = fields.next()?;
+        (fields.next()? == "00000000").then_some(name)
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn net_dev(dev: &str) -> Vec<(String, u64, u64)> {
+    dev.lines()
+        .filter_map(|line| {
+            let (name, values) = line.rsplit_once(':')?;
+            let mut values = values.split_ascii_whitespace();
+            let rx = values.next()?.parse().ok()?;
+            let tx = values.nth(7)?.parse().ok()?;
+            Some((name.trim().to_owned(), rx, tx))
+        })
+        .collect()
+}
+
 fn networks(
-    dev: &str,
-    routes: &str,
+    interfaces: Vec<(String, u64, u64)>,
+    default: Option<&str>,
     ips: HashMap<String, IpAddr>,
     counters: &mut Counters,
     elapsed: f64,
 ) -> Vec<Network> {
-    let default = routes.lines().find_map(|line| {
-        let mut fields = line.split_ascii_whitespace();
-        let name = fields.next()?;
-        (fields.next()? == "00000000").then_some(name)
-    });
     let previous = std::mem::take(counters);
-    let mut result: Vec<_> = dev
-        .lines()
-        .filter_map(|line| {
-            let (name, values) = line.rsplit_once(':')?;
-            let name = name.trim();
-            let mut values = values.split_ascii_whitespace();
-            let rx = values.next()?.parse().ok()?;
-            let tx = values.nth(7)?.parse().ok()?;
-            let (down_bps, up_bps) = rates((rx, tx), previous.get(name), elapsed);
-            counters.insert(name.to_owned(), (rx, tx));
-            Some(Network {
-                name: printable(name),
-                ip: ips.get(name).map(ToString::to_string).unwrap_or_default(),
+    let mut result: Vec<_> = interfaces
+        .into_iter()
+        .map(|(name, rx, tx)| {
+            let (down_bps, up_bps) = rates((rx, tx), previous.get(&name), elapsed);
+            let network = Network {
+                name: printable(&name),
+                ip: ips.get(&name).map(ToString::to_string).unwrap_or_default(),
                 rx,
                 tx,
                 down_bps,
                 up_bps,
-            })
+            };
+            counters.insert(name, (rx, tx));
+            network
         })
         .collect();
-    let key = |name: &str| (Some(name) != default, name == "lo");
+    let key = |name: &str| (Some(name) != default, is_loopback(name));
     result.sort_by(|a, b| key(&a.name).cmp(&key(&b.name)).then(a.name.cmp(&b.name)));
     result
 }
@@ -519,11 +608,14 @@ mod tests {
     fn cpu_deltas_ignore_guest_and_keep_hotplugged_cores_separate() {
         let mut sampler = SystemSampler::default();
         let mut first = System::default();
-        sampler.cpu_usage("cpu 10 0 0 10 0\ncpu10 5 0 0 5\ncpu1 5 0 0 5", &mut first);
+        sampler.cpu_usage(
+            stat_times("cpu 10 0 0 10 0\ncpu10 5 0 0 5\ncpu1 5 0 0 5"),
+            &mut first,
+        );
         assert_eq!(first.cores, [0.0, 0.0]);
         let mut next = System::default();
         sampler.cpu_usage(
-            "cpu 15 0 0 12 3 0 0 0 4\ncpu10 10 0 0 5\ncpu2 80 0 0 30",
+            stat_times("cpu 15 0 0 12 3 0 0 0 4\ncpu10 10 0 0 5\ncpu2 80 0 0 30"),
             &mut next,
         );
         assert_eq!(next.cpu, 50.0);
@@ -567,8 +659,15 @@ mod tests {
     #[test]
     fn network_rates_follow_interface_not_position_and_reset() {
         let mut old = Counters::new();
-        let sample =
-            |dev, old: &mut Counters| networks(dev, "wlan0 00000000", HashMap::new(), old, 0.5);
+        let sample = |dev, old: &mut Counters| {
+            networks(
+                net_dev(dev),
+                default_route("wlan0 00000000"),
+                HashMap::new(),
+                old,
+                0.5,
+            )
+        };
         let first = sample(
             "eth0: 40 0 0 0 0 0 0 0 10\nwlan0: 10 0 0 0 0 0 0 0 20",
             &mut old,

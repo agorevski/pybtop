@@ -11,7 +11,7 @@ pub const PRESETS: [[bool; 4]; 4] = [
 ];
 const PANELS: [&str; 4] = ["cpu", "mem", "net", "proc"];
 const HELP: &str = "\
-pybtop-rs — native Linux resource monitor
+pybtop-rs — native Linux and macOS resource monitor
 Usage: pybtop-rs [options]
   -u, --update MS     Sampling interval (100–86400000 ms)
   -p, --preset ID     0 all, 1 CPU/processes, 2 system, 3 CPU/network

@@ -1,5 +1,10 @@
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("pybtop-rs supports Linux and macOS only");
+
 mod app;
 mod gpu;
+#[cfg(target_os = "macos")]
+mod macos;
 mod model;
 mod overlay;
 mod process;

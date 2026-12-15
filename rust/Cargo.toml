@@ -2,7 +2,7 @@
 name = "pybtop-rs"
 version = "0.1.0"
 edition = "2021"
-description = "Native Linux terminal resource monitor"
+description = "Native Linux and macOS terminal resource monitor"
 
 [dependencies]
 crossterm = "0.28"

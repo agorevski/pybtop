@@ -8,7 +8,7 @@ A clean-room Python re-implementation of the [btop++](https://github.com/aristoc
 terminal resource monitor, reverse engineered from the installed binary and its observable behaviour.
 It uses only the Python standard library (plus `ctypes` for NVIDIA NVML).
 
-Prefer a native executable? The [Rust port](rust/) runs independently of Python. Build once with
+Prefer a native executable? The [Rust port](rust/) runs independently of Python on Linux and macOS. Build once with
 `cargo build --release --locked --manifest-path rust/Cargo.toml`, then run `./rust/target/release/pybtop-rs`.
 
 See [docs/REVERSE_ENGINEERING.md](docs/REVERSE_ENGINEERING.md) for how the behaviour was derived,

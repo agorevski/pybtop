@@ -2,13 +2,13 @@ use crate::{
     model::{Action, Dashboard, Gpu, Process, Sort, System},
     process,
     settings::{Settings, MAX_MS, MIN_MS, PRESETS},
+    system,
 };
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::layout::{Position, Rect};
 use std::{
     collections::{HashSet, VecDeque},
     io,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
     time::{Duration, Instant},
 };
 
@@ -72,9 +72,13 @@ impl App {
             .or_else(|| {
                 sys.networks
                     .iter()
-                    .position(|n| n.name != "lo" && !n.ip.is_empty())
+                    .position(|n| !system::is_loopback(&n.name) && !n.ip.is_empty())
             })
-            .or_else(|| sys.networks.iter().position(|n| n.name != "lo"))
+            .or_else(|| {
+                sys.networks
+                    .iter()
+                    .position(|n| !system::is_loopback(&n.name))
+            })
             .unwrap_or_default();
         if d.system.networks.get(d.network).map(|n| &n.name)
             != sys.networks.get(index).map(|n| &n.name)
@@ -588,7 +592,9 @@ fn identity(p: &Process) -> (i32, u64) {
     (p.pid, p.start)
 }
 
+#[cfg(target_os = "linux")]
 fn send(pid: i32, start: u64, signal: i32) -> io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     // Pin the task before checking start time. Never fall back to a potentially recycled PID.
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
     if fd < 0 {
@@ -608,6 +614,24 @@ fn send(pid: i32, start: u64, signal: i32) -> io::Result<()> {
         )
     };
     if result == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn send(pid: i32, start: u64, signal: i32) -> io::Result<()> {
+    // kill() treats 0 and negative PIDs as process groups; only ever target one process.
+    if pid <= 0 {
+        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    // macOS has no pidfd, so the start-time check and kill() are two steps. macOS allocates
+    // PIDs sequentially up to 99999, so reuse inside this window is very unlikely but possible.
+    if process::start_ticks(pid) != Some(start) {
+        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    if unsafe { libc::kill(pid, signal) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())

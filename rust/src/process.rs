@@ -2,11 +2,79 @@ use crate::model::{CpuHistory, Dashboard, Process, ProcessRow, Sort};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
-use std::fs::{self, File};
-use std::io::Read;
-use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use std::time::Instant;
+
+#[cfg(target_os = "macos")]
+use crate::macos as platform;
+pub use platform::start_ticks;
+
+/// Linux reads each process from procfs.
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::{parse_stat, stat_fields, sysconf, Process};
+    use std::fs::{self, File};
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    pub fn ticks_per_second() -> f64 {
+        sysconf(libc::_SC_CLK_TCK, 100) as f64
+    }
+
+    pub fn uptime() -> f64 {
+        fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_ascii_whitespace().next()?.parse::<f64>().ok())
+            .unwrap_or_default()
+    }
+
+    pub fn start_ticks(pid: i32) -> Option<u64> {
+        let bytes = fs::read(format!("/proc/{pid}/stat")).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let (_, mut fields) = stat_fields(&text)?;
+        fields.nth(19)?.parse().ok()
+    }
+
+    /// Calls f(process, uid, cpu_ticks) for every readable /proc entry.
+    pub fn each_process(mut f: impl FnMut(Process, u32, u64)) -> bool {
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return false;
+        };
+        let page_size = sysconf(libc::_SC_PAGESIZE, 4096);
+        let mut buf = Vec::with_capacity(4096);
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                continue;
+            };
+            let mut path = entry.path().join("stat");
+            buf.clear();
+            if File::open(&path)
+                .and_then(|mut f| f.read_to_end(&mut buf))
+                .is_err()
+            {
+                continue;
+            }
+            let Some((mut p, ticks)) = parse_stat(pid, &String::from_utf8_lossy(&buf), page_size)
+            else {
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else { continue };
+            if !p.kernel {
+                path.set_file_name("cmdline");
+                buf.clear();
+                if File::open(path)
+                    .and_then(|f| f.take(64 * 1024).read_to_end(&mut buf))
+                    .is_ok()
+                {
+                    let command = String::from_utf8_lossy(&buf);
+                    p.command = super::printable(command.trim_end_matches('\0')).into_boxed_str();
+                }
+            }
+            f(p, meta.uid(), ticks);
+        }
+        true
+    }
+}
 
 #[derive(Default)]
 pub struct ProcessSampler {
@@ -14,7 +82,7 @@ pub struct ProcessSampler {
     last_sample: Option<Instant>,
 }
 
-fn printable(text: &str) -> String {
+pub fn printable(text: &str) -> String {
     text.chars()
         .map(|c| match c {
             '\0' => ' ',
@@ -52,6 +120,7 @@ fn user_name(uid: u32) -> String {
     uid.to_string()
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn stat_fields(text: &str) -> Option<(&str, std::str::SplitAsciiWhitespace<'_>)> {
     // comm can itself contain spaces, newlines and closing parentheses.
     let (_, tail) = text.split_once('(')?;
@@ -59,13 +128,7 @@ fn stat_fields(text: &str) -> Option<(&str, std::str::SplitAsciiWhitespace<'_>)>
     Some((name, fields.split_ascii_whitespace()))
 }
 
-pub fn start_ticks(pid: i32) -> Option<u64> {
-    let bytes = fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let text = String::from_utf8_lossy(&bytes);
-    let (_, mut fields) = stat_fields(&text)?;
-    fields.nth(19)?.parse().ok()
-}
-
+#[cfg(any(target_os = "linux", test))]
 fn parse_stat(pid: i32, text: &str, page_size: u64) -> Option<(Process, u64)> {
     const PF_KTHREAD: u64 = 0x0020_0000;
     let (name, mut fields) = stat_fields(text)?;
@@ -128,58 +191,22 @@ fn update_usage(
 
 impl ProcessSampler {
     pub fn sample(&mut self) -> Vec<Process> {
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return Vec::new();
-        };
         let now = Instant::now();
-        let hz = sysconf(libc::_SC_CLK_TCK, 100) as f64;
+        let hz = platform::ticks_per_second();
         let cores = sysconf(libc::_SC_NPROCESSORS_ONLN, 1) as f64;
-        let page_size = sysconf(libc::_SC_PAGESIZE, 4096);
         let capacity = self
             .last_sample
             .map_or(0.0, |last| (now - last).as_secs_f64() * hz * cores);
-        let uptime = fs::read_to_string("/proc/uptime")
-            .ok()
-            .and_then(|s| s.split_ascii_whitespace().next()?.parse::<f64>().ok())
-            .unwrap_or_default();
+        let uptime = platform::uptime();
         let mut users = HashMap::<u32, Arc<str>>::new();
         let mut current = HashMap::with_capacity(self.previous.len());
         let mut processes = Vec::with_capacity(self.previous.len());
-        let mut buf = Vec::with_capacity(4096);
-        for entry in entries.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
-                continue;
-            };
-            let mut path = entry.path().join("stat");
-            buf.clear();
-            if File::open(&path)
-                .and_then(|mut f| f.read_to_end(&mut buf))
-                .is_err()
-            {
-                continue;
-            }
-            let Some((mut p, ticks)) = parse_stat(pid, &String::from_utf8_lossy(&buf), page_size)
-            else {
-                continue;
-            };
-            let Ok(meta) = entry.metadata() else { continue };
-            let uid = meta.uid();
+        let listed = platform::each_process(|mut p, uid, ticks| {
             p.user = users
                 .entry(uid)
                 .or_insert_with(|| user_name(uid).into())
                 .clone();
-            if !p.kernel {
-                path.set_file_name("cmdline");
-                buf.clear();
-                if File::open(path)
-                    .and_then(|f| f.take(64 * 1024).read_to_end(&mut buf))
-                    .is_ok()
-                {
-                    let command = String::from_utf8_lossy(&buf);
-                    p.command = printable(command.trim_end_matches('\0')).into_boxed_str();
-                }
-            }
-            let key = (pid, p.start);
+            let key = (p.pid, p.start);
             let previous = self.previous.get(&key);
             update_usage(
                 &mut p,
@@ -195,6 +222,9 @@ impl ProcessSampler {
             p.cpu_history.push(p.cpu);
             current.insert(key, (ticks, p.cpu_history));
             processes.push(p);
+        });
+        if !listed {
+            return Vec::new();
         }
         self.previous = current;
         self.last_sample = Some(now);
