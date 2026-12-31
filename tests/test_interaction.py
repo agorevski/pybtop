@@ -2,7 +2,8 @@
 
 import pytest
 
-from pybtop.app import App, CliOptions
+from pybtop.app import App, CliOptions, Timings
+from pybtop.cli import parse_args
 from pybtop.collectors.processes import ProcessInfo
 from pybtop.config import Config
 from pybtop.defaults import DEFAULTS
@@ -75,3 +76,35 @@ def test_click_to_sort_reverse_and_restore_tree_children(app):
     app._change_option(next(i for i, opt in enumerate(OPTIONS) if opt[1] == "proc_tree"), 1)
     assert not app.proc_tree and len(app.procs) == 2
     assert app.procs[0].mem_percent == 4
+
+
+def test_no_gpu_loads_nvml_only_when_enabled_and_is_not_saved(monkeypatch, tmp_path):
+    loads = []
+
+    def missing(name):
+        loads.append(name)
+        raise OSError(name)
+
+    monkeypatch.setattr("pybtop.collectors.sensors.ctypes.CDLL", missing)
+    path = tmp_path / "btop.conf"
+    app = App(Config(DEFAULTS), parse_args(["--no-gpu"]), "")
+    app.sample()
+    assert loads == [] and app.cfg["show_gpu_info"] == "Off"
+    app.save_config(str(path))
+    assert not path.exists()
+
+    app.handle_key("r")
+    app.proc_reversed = app.cfg["proc_reversed"] = True
+    app.save_config(str(path))
+    assert 'show_gpu_info = "Auto"' in path.read_text()
+
+    app.cfg["show_gpu_info"] = "Off"
+    app.handle_key("5")
+    app.sample()
+    app.sample()
+    assert loads == ["libnvidia-ml.so.1", "libnvidia-ml.so"]
+
+
+def test_debug_timings_match_the_native_ports():
+    times = Timings(start=1.0, sampled=1.02, first=1.05, frames=4, drawing=0.01)
+    assert times.text() == "First frame 50.000ms, system 20.000ms, processes 20.000ms, 4 frames, mean draw 2.500ms"

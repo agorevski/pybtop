@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Benchmark interactive terminal monitors side by side on Linux.
 
-Each binary gets its own pty and an empty XDG_CONFIG_HOME. In the steady-state scenarios all of
+A program is an executable, or a directory with a `__main__.py`, which runs under the Python running
+this script. Each gets its own pty and an empty XDG_CONFIG_HOME. In the steady-state scenarios all of
 them run at the same time, so host load hits every one alike; startup is timed one launch at a
 time. Launch order rotates between repeats. Ratios are paired: each repeat is compared with the
 first binary in that same repeat, and the median ratio is shown with its range.
 
     python3 blood/bench/compare.py
     python3 blood/bench/compare.py --scenario idle --duration 60 --repeat 5 --json out.json
-    python3 blood/bench/compare.py A=path/to/a B=path/to/b
+    python3 blood/bench/compare.py rust=rust/target/release/pybtop-rs python=pybtop
 """
 
 import argparse
@@ -36,6 +37,7 @@ REPO = HERE.parents[1]
 DEFAULTS = {
     "rust": REPO / "rust/target/release/pybtop-rs",
     "blood": REPO / "blood/pybtop-blood",
+    "python": REPO / "pybtop",
 }
 TICK = os.sysconf("SC_CLK_TCK")
 ANSI = re.compile(
@@ -96,6 +98,14 @@ STARTUP = [
 
 class BenchError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class Program:
+    source: Path
+    argv: tuple
+    env: dict
+    bytes: int
 
 
 def millis(text):
@@ -273,7 +283,7 @@ class Runner:
                 os.close(c.fd)
         self.children.clear()
 
-    def launch(self, name, path, args, size):
+    def launch(self, name, program, args, size):
         self.serial += 1
         config = self.work / f"config-{self.serial}"
         config.mkdir()
@@ -282,7 +292,8 @@ class Runner:
         env.update(
             XDG_CONFIG_HOME=str(config), TERM="xterm-256color", COLORTERM="truecolor", LANG="C.UTF-8"
         )
-        argv = [str(path), *args]
+        env.update(program.env)
+        argv = [*program.argv, *args]
         window = struct.pack("HHHH", size[1], size[0], 0, 0)
         ready, stamp = os.pipe()
         pid, fd = os.forkpty()
@@ -304,7 +315,7 @@ class Runner:
         started = os.read(ready, 8)
         os.close(ready)
         if len(started) != 8:
-            raise BenchError(f"{name}: could not start {path}")
+            raise BenchError(f"{name}: could not start {program.source}")
         child.started = struct.unpack("q", started)[0]
         return child
 
@@ -468,10 +479,10 @@ def measure(runner, bins, order, scenario, warmup, duration):
         return results
 
 
-def startup(runner, name, path, scenario, hold):
+def startup(runner, name, program, scenario, hold):
     """One launch on an otherwise quiet harness, held long enough for the first samples."""
     with runner:
-        c = runner.launch(name, path, scenario.args(), scenario.size)
+        c = runner.launch(name, program, scenario.args(), scenario.size)
         runner.pump(c.started + int(hold * 1e9))
         if not c.first_byte:
             runner.pump(c.started + int(5e9), lambda: c.first_byte)
@@ -526,7 +537,7 @@ def table(runs, names, metrics):
 
 
 def named_binaries(specs, work):
-    bins, sources = {}, {}
+    bins = {}
     if not specs:
         specs = [f"{name}={path}" for name, path in DEFAULTS.items()]
     if len(specs) < 2:
@@ -536,21 +547,28 @@ def named_binaries(specs, work):
         if not eq:
             name, path = Path(spec).name, spec
         path = Path(path).resolve()
-        if not os.access(path, os.X_OK) or not path.is_file():
+        package = (path / "__main__.py").is_file()
+        if not package and (not os.access(path, os.X_OK) or not path.is_file()):
             raise BenchError(f"no executable at {path}; build it first")
         unique, n = name, 2
         while unique in bins:
             unique, n = f"{name}#{n}", n + 1
+        program = Path(sys.executable).resolve() if package else path
         # Every process of one file shares its pages, so another running copy would lower PSS.
         copy = work / f"bin-{len(bins)}"
-        shutil.copy2(path, copy)
+        shutil.copy2(program, copy)
         # Pages of a file not yet written back would count as private dirty memory.
         fd = os.open(copy, os.O_RDONLY)
         os.fsync(fd)
         os.close(fd)
-        bins[unique] = copy
-        sources[unique] = str(path)
-    return bins, sources
+        if package:
+            # A copied interpreter cannot find its library by itself.
+            env = {"PYTHONHOME": sys.base_prefix, "PYTHONPATH": str(path.parent)}
+            size = sum(p.stat().st_size for p in path.rglob("*.py"))
+            bins[unique] = Program(path, (str(copy), "-m", path.name), env, size)
+        else:
+            bins[unique] = Program(path, (str(copy),), {}, path.stat().st_size)
+    return bins
 
 
 def host():
@@ -575,14 +593,14 @@ def positive(text):
 
 def arguments():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("binaries", nargs="*", metavar="[NAME=]PATH", help="default: the Rust and Blood release builds")
+    parser.add_argument("binaries", nargs="*", metavar="[NAME=]PATH", help="default: the Rust and Blood release builds and the Python app")
     known = "; ".join(f"{k}: {s.about}" for k, s in SCENARIOS.items())
     parser.add_argument("-s", "--scenario", action="append", choices=[*SCENARIOS, "startup"], help=f"repeatable; default: all. {known}; startup: launch times")
     parser.add_argument("-d", "--duration", type=positive, default=20.0, help="measured seconds per repeat (%(default)s); use whole multiples of the interval")
     parser.add_argument("-r", "--repeat", type=int, default=4, help="repeats per scenario (%(default)s); an even number balances launch order")
     parser.add_argument("--warmup", type=positive, default=3.0, help="seconds before measuring (%(default)s)")
     parser.add_argument("--startup-repeat", type=int, default=30, help="launches per binary (%(default)s)")
-    parser.add_argument("--startup-hold", type=positive, default=0.4, help="seconds each startup launch stays open (%(default)s)")
+    parser.add_argument("--startup-hold", type=positive, default=1.0, help="seconds each startup launch stays open (%(default)s)")
     parser.add_argument("--key-rate", type=positive, default=20.0, help="keys per second in the input scenario (%(default)s)")
     parser.add_argument("--json", metavar="FILE", help="also write every raw result ('-' prints JSON instead of the tables)")
     parser.add_argument("--work-dir", type=Path, default=HERE, help="where the temporary config directory goes (%(default)s)")
@@ -598,13 +616,13 @@ def interrupted(number, _frame):
 
 def bench(args, work):
     say = lambda text: print(text, file=sys.stderr, flush=True)
-    bins, sources = named_binaries(args.binaries, work)
+    bins = named_binaries(args.binaries, work)
     names = list(bins)
     chosen = list(dict.fromkeys(args.scenario or ["startup", *SCENARIOS]))
     runner = Runner(work)
     report = {
         "host": host(),
-        "binaries": {n: {"path": sources[n], "bytes": p.stat().st_size} for n, p in bins.items()},
+        "binaries": {n: {"path": str(p.source), "bytes": p.bytes} for n, p in bins.items()},
         "settings": {k: getattr(args, k) for k in ("duration", "warmup", "repeat", "startup_repeat", "startup_hold", "key_rate")},
         "scenarios": {},
     }

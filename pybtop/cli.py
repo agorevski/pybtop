@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 from . import config as config_mod
 from . import log
 from .app import BTOP_COMPAT_VERSION, VERSION, App, CliOptions, clamp_update_ms, run
 from .defaults import DEFAULTS
 
-HELP_TEXT = """usage: pybtop [-h] [-v] [-/+t] [-p <id>] [-u <ms>] [--utf-force] [--debug]
+HELP_TEXT = """usage: pybtop [-h] [-v] [-/+t] [-p <id>] [-u <ms>] [--no-gpu] [--utf-force] [--debug]
 
 optional arguments:
   -h, --help            show this help message and exit
@@ -20,9 +21,11 @@ optional arguments:
   +t, --tty_off         force (OFF) tty mode
   -p, --preset <id>     start with preset, integer value between 0-9
   -u, --update <ms>     set the program update rate in milliseconds
+  --no-gpu              start without loading NVIDIA libraries (5 turns GPUs on)
   --utf-force           force start even if no UTF-8 locale was detected
   --debug               start in DEBUG mode: shows microsecond timer for information collect
-                        and screen draw functions and sets loglevel to DEBUG
+                        and screen draw functions, sets loglevel to DEBUG and prints
+                        startup and drawing times on exit
 """
 
 
@@ -64,6 +67,8 @@ def parse_args(argv: list[str]) -> CliOptions:
                 raise ArgError("ERROR: Update option needs an argument")
             i += 1
             opts.update_ms = _parse_update(argv[i])
+        elif arg == "--no-gpu":
+            opts.no_gpu = True
         elif arg == "--utf-force":
             opts.utf_force = True
         elif arg == "--debug":
@@ -91,6 +96,7 @@ def has_utf8_locale() -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    started = time.perf_counter()
     argv = sys.argv[1:] if argv is None else argv
     try:
         cli = parse_args(argv)
@@ -130,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg["update_ms"] = cli.update_ms
     user_theme_dir = os.path.join(config_mod.config_dir(), "themes")
     app = App(cfg, cli, user_theme_dir)
-    return run(app, path)
+    return run(app, path, started)
 
 
 if __name__ == "__main__":

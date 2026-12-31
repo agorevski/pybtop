@@ -29,10 +29,11 @@ what was verified, and what is not reproduced.
 python3 -m pybtop                 # from this directory
 python3 -m pybtop -p 1 -u 1000    # start with preset 1 and a 1 s update interval
 python3 -m pybtop -lc             # low-colour (256-colour) output
+python3 -m pybtop --no-gpu        # skip loading NVIDIA libraries; press 5 to turn GPUs on
 ```
 
 Command-line flags, error messages and exit codes follow btop 1.3.0 (`-h`, `-v`, `-lc`, `-t`, `+t`,
-`-p`, `-u`, `--utf-force`, `--debug`).
+`-p`, `-u`, `--utf-force`, `--debug`). `--no-gpu` is an addition and lasts for one run.
 
 ## Keys
 
@@ -72,7 +73,8 @@ the system themes in `/usr/share/btop/themes` are read as well. Saving keeps the
 comments and unknown keys and rewrites only the values that changed.
 
 `--debug` writes a btop-style log to `$XDG_CONFIG_HOME/pybtop/btop.log` (default
-`~/.config/pybtop/btop.log`); nothing is logged to the terminal.
+`~/.config/pybtop/btop.log`); log lines never go to the terminal. On exit it also prints
+startup and drawing times.
 
 ## Layout of the code
 

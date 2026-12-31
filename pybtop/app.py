@@ -58,6 +58,7 @@ class CliOptions:
     tty: bool | None = None
     preset: int | None = None
     update_ms: int | None = None
+    no_gpu: bool = False
     utf_force: bool = False
     debug: bool = False
 
@@ -152,7 +153,10 @@ class App:
         self.net_total_rx = 0
         self.net_total_tx = 0
         self.net_scale_top = NET_TOP_FLOOR
-        self.gpu_reader = sens_c.NvidiaGpus()
+        self.configured_gpu = cfg.get_str("show_gpu_info")
+        if cli.no_gpu:
+            cfg["show_gpu_info"] = "Off"
+        self.gpu_reader = sens_c.NvidiaGpus(load=not cli.no_gpu)
         self.gpus: list[sens_c.GpuInfo] = []
         self.gpu_hist: list[deque[float]] = []
         self.proc_sampler = proc_c.ProcessSampler(self.mem.total if self.mem else 0)
@@ -312,6 +316,8 @@ class App:
         self.net_total_rx = self.net_monitor.total_rx
         self.net_total_tx = self.net_monitor.total_tx
 
+        if self.cfg.get_str("show_gpu_info") != "Off":
+            self.gpu_reader.load()
         self.gpus = self.gpu_reader.read()
         if len(self.gpu_hist) != len(self.gpus):
             self.gpu_hist = [deque(maxlen=HISTORY) for _ in self.gpus]
@@ -993,15 +999,42 @@ class App:
         self.cfg["shown_boxes"] = " ".join(b for b in ALL_BOXES if b in self.shown)
         self.cfg["proc_sorting"] = self.proc_sort
         if self.cfg.values != self.values_snapshot:
+            if self.cli.no_gpu and self.cfg.get_str("show_gpu_info") == "Off":
+                self.cfg["show_gpu_info"] = self.configured_gpu  # --no-gpu lasts for one run
             log.debug(f"Writing new config file: {path}")
             config_mod.write_config(self.cfg.values, path)
 
 
-def run(app: App, config_path: str) -> int:
+@dataclass
+class Timings:
+    """What `--debug` reports on exit, in `perf_counter` seconds."""
+
+    start: float
+    sampled: float
+    first: float | None = None
+    frames: int = 0
+    drawing: float = 0.0
+
+    def text(self) -> str:
+        def ms(seconds: float) -> str:
+            return f"{seconds * 1e3:.3f}ms"
+
+        first = "none" if self.first is None else ms(self.first - self.start)
+        sampled = ms(self.sampled - self.start)
+        return (
+            f"First frame {first}, system {sampled}, processes {sampled}, "
+            f"{self.frames} frames, mean draw {ms(self.drawing / max(self.frames, 1))}"
+        )
+
+
+def run(app: App, config_path: str, started_at: float | None = None) -> int:
     """Enter the alternate screen, run the sampling/input loop, then restore the terminal."""
     fd = sys.stdin.fileno()
     old_attrs = termios.tcgetattr(fd)
     out = sys.stdout
+    # App() takes the first sample, so everything is ready by now.
+    ready_at = time.perf_counter()
+    times = Timings(ready_at if started_at is None else started_at, ready_at)
     decoder = KeyDecoder()
     renderer = FrameRenderer()
     tty.setcbreak(fd)
@@ -1030,10 +1063,16 @@ def run(app: App, config_path: str) -> int:
             if size != last_size or app.dirty:
                 last_size = size
                 app.dirty = False
+                drawing = time.perf_counter()
                 frame = app.render(size.columns, size.lines, renderer)
                 if frame:
                     out.write(frame)
                     out.flush()
+                drawn = time.perf_counter()
+                times.frames += 1
+                times.drawing += drawn - drawing
+                if times.first is None:
+                    times.first = drawn
             now = time.monotonic()
             deadline = now + 0.25
             if not paused:
@@ -1061,6 +1100,8 @@ def run(app: App, config_path: str) -> int:
         out.write(MOUSE_OFF + "\x1b[0m\x1b[?25h\x1b[?1049l")
         out.flush()
         termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+        if app.cli.debug:
+            sys.stderr.write(times.text() + "\n")
         app.gpu_reader.close()
         try:
             app.save_config(config_path)

@@ -1,7 +1,7 @@
 """btop-style debug log, written only when --debug is given.
 
 The file is btop.log in the config directory (btop keeps it next to btop.conf), one line per
-message as `YYYY/MM/DD (HH:MM:SS) | LEVEL: text`. Nothing is ever written to the terminal.
+message as `YYYY/MM/DD (HH:MM:SS) | LEVEL: text`. Log lines never go to the terminal.
 """
 
 from __future__ import annotations

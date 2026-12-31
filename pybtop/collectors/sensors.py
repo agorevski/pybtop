@@ -136,13 +136,19 @@ class NvidiaGpus:
 
     LIB_NAMES = ("libnvidia-ml.so.1", "libnvidia-ml.so")
 
-    def __init__(self) -> None:
+    def __init__(self, load: bool = True) -> None:
         self._lib = None
         self._handles: list[ctypes.c_void_p] = []
         self._names: list[str] = []
-        self._load()
+        self._tried = False
+        if load:
+            self.load()
 
-    def _load(self) -> None:
+    def load(self) -> None:
+        """Load NVML if that has not been tried yet."""
+        if self._tried:
+            return
+        self._tried = True
         for name in self.LIB_NAMES:
             try:
                 lib = ctypes.CDLL(name)
