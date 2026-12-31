@@ -105,28 +105,32 @@ tests/                pytest unit tests (parsers, arithmetic, layout, graph/huma
 python3 -m pytest -q tests
 ```
 
-## Rust and Blood performance
+## Python, Rust and Blood performance
 
 <!-- metrics:start -->
-| | Rust | Blood | Blood / Rust |
-|---|---:|---:|---:|
-| CPU, 2 s refresh | 14.2 ms/s | 11.7 ms/s | 0.81 |
-| CPU, 2 s refresh, 4 GPUs | 18.6 ms/s | 15.5 ms/s | 0.83 |
-| CPU, 100 ms refresh | 249 ms/s | 201 ms/s | 0.81 |
-| CPU, 20 keys/s | 39.6 ms/s | 25.3 ms/s | 0.64 |
-| Mean time to draw a frame | 1,298 µs | 661 µs | 0.51 |
-| Memory (PSS), 120×40 terminal | 2.49 MiB | 2.84 MiB | 1.13 |
-| Memory (PSS), 200×60 terminal | 3.07 MiB | 3.07 MiB | 1.00 |
-| Memory (PSS), 4 GPUs | 18.43 MiB | 18.77 MiB | 1.02 |
-| Startup to complete first frame | 5.27 ms | 4.72 ms | 0.90 |
-| Binary size | 1,188 KiB | 1,341 KiB | 1.13 |
+| | Python | Rust | Blood | Python / Rust | Blood / Rust |
+|---|---:|---:|---:|---:|---:|
+| CPU, 2 s refresh | 28.8 ms/s | 13.6 ms/s | 11.2 ms/s | 2.12 | 0.82 |
+| CPU, 2 s refresh, 4 GPUs | 35.7 ms/s | 17.7 ms/s | 15.2 ms/s | 1.98 | 0.83 |
+| CPU, 100 ms refresh | 338 ms/s\* | 247 ms/s | 193 ms/s | 1.37\* | 0.78 |
+| CPU, 20 keys/s | 265 ms/s | 38.5 ms/s | 24.5 ms/s | 6.87 | 0.63 |
+| Mean time to draw a frame | 5,813 µs | 1,314 µs | 654 µs | 4.48 | 0.50 |
+| Memory (PSS), 120×40 terminal | 15.46 MiB | 2.54 MiB | 2.84 MiB | 6.07 | 1.12 |
+| Memory (PSS), 200×60 terminal | 16.22 MiB | 3.10 MiB | 3.07 MiB | 5.24 | 1.00 |
+| Memory (PSS), 4 GPUs | 31.05 MiB | 18.17 MiB | 18.44 MiB | 1.71 | 1.02 |
+| Startup to complete first frame | 165 ms | 5.11 ms | 4.42 ms | 33 | 0.87 |
+| Size on disk | 196 KiB, plus Python | 1,188 KiB | 1,341 KiB | | 1.13 |
 <!-- metrics:end -->
 
-Lower is better. Measured on 31 December 2026: medians from both running at the same time on an
-otherwise quiet 36-thread Xeon W-2295 with about 620 processes, in a 120×40 terminal at a 2 s refresh without GPUs unless noted. The two programs use
-different terminal libraries and read `/proc` differently, so this doesn't compare the languages
-themselves. See [the method, causes and noise](blood/README.md#rust-and-blood-compared), or rerun it with
-`python3 blood/bench/compare.py`.
+\* Python can't keep up with a 100 ms refresh. It managed about 6 refreshes a second against 10 for the
+others, so each refresh cost it about 2.3 times as much CPU as Rust.
+
+Lower is better. Measured on 31 December 2026 with Python 3.13: medians from all three running at the
+same time on a lightly loaded 36-thread Xeon W-2295 with about 620 processes, in a 120×40 terminal at
+a 2 s refresh without GPUs unless noted. The Python app redraws once per refresh, while the other two
+also redraw every second for the clock. The programs also differ in design, so this doesn't compare
+the languages themselves. See [the method, causes and noise](blood/README.md#python-rust-and-blood-compared),
+or rerun it with `python3 blood/bench/compare.py`.
 
 ## Known differences from btop
 

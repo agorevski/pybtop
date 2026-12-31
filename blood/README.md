@@ -30,41 +30,57 @@ blood check && blood lint && blood test
 python3 bench/compare.py --help
 ```
 
-`bench/compare.py` runs the Rust and Blood release builds side by side, each on its own pseudo-terminal.
+`bench/compare.py` runs the Rust and Blood release builds and the Python app side by side, each on its
+own pseudo-terminal.
 
-## Rust and Blood compared
+## Python, Rust and Blood compared
 
 Measured on 31 December 2026: Xeon W-2295 (36 threads), Linux 6.8, about 620 processes, 4 GPUs,
-rustc 1.98.0, Blood 0.0.28, default release builds, both ports at `d4d6091`. Both ran at the same
-time on an otherwise quiet machine (median load 0.6). Medians of four 20-second runs; startup is the
-median of 30 launches.
+Python 3.13.9, rustc 1.98.0, Blood 0.0.28, default release builds, all at `51dc4c0`. All three ran at
+the same time on a lightly loaded machine (median load 2.5, including the benchmark). Medians of four
+20-second runs; startup is the median of 30 launches.
 
-| Scenario | Metric | Rust | Blood | Blood / Rust |
-|---|---|---:|---:|---:|
-| 2 s refresh, 120×40, no GPU | CPU, ms per second | 14.2 | 11.7 | 0.81 |
-| | Mean draw, µs | 1,298 | 661 | 0.51 |
-| | PSS, MiB | 2.49 | 2.84 | 1.13 |
-| | RSS, MiB | 5.07 | 5.40 | 1.07 |
-| | Terminal output, bytes/s | 2,818 | 1,926 | 0.68 |
-| 2 s refresh, 120×40, 4 GPUs | CPU, ms per second | 18.6 | 15.5 | 0.83 |
-| | PSS, MiB | 18.43 | 18.77 | 1.02 |
-| 2 s refresh, 200×60, no GPU | CPU, ms per second | 16.5 | 12.8 | 0.77 |
-| | Mean draw, µs | 2,292 | 973 | 0.43 |
-| | PSS, MiB | 3.07 | 3.07 | 1.00 |
-| 2 s refresh, 200×60, 4 GPUs | CPU, ms per second | 21.6 | 16.6 | 0.78 |
-| | PSS, MiB | 19.03 | 19.05 | 1.00 |
-| 100 ms refresh, 120×40, no GPU | CPU, ms per second | 249 | 201 | 0.81 |
-| | PSS, MiB | 2.71 | 3.10 | 1.15 |
-| 100 ms refresh, 120×40, 4 GPUs | CPU, ms per second | 326 | 275 | 0.84 |
-| 20 keys/s, 120×40, no GPU | CPU, ms per second | 39.6 | 25.3 | 0.64 |
-| Startup, 120×40, no GPU | First output byte, ms | 2.72 | 3.97 | 1.45 |
-| | Complete first frame, ms | 5.27 | 4.72 | 0.90 |
-| Binary | Size, KiB | 1,188 | 1,341 | 1.13 |
+| Scenario | Metric | Python | Rust | Blood | Python / Rust | Blood / Rust |
+|---|---|---:|---:|---:|---:|---:|
+| 2 s refresh, 120×40, no GPU | CPU, ms per second | 28.8 | 13.6 | 11.2 | 2.12 | 0.82 |
+| | Mean draw, µs | 5,813 | 1,314 | 654 | 4.48 | 0.50 |
+| | PSS, MiB | 15.46 | 2.54 | 2.84 | 6.07 | 1.12 |
+| | RSS, MiB | 18.77 | 5.14 | 5.40 | 3.66 | 1.05 |
+| | Terminal output, bytes/s | 8,773 | 3,483 | 2,404 | 2.44 | 0.68 |
+| 2 s refresh, 120×40, 4 GPUs | CPU, ms per second | 35.7 | 17.7 | 15.2 | 1.98 | 0.83 |
+| | PSS, MiB | 31.05 | 18.17 | 18.44 | 1.71 | 1.02 |
+| 2 s refresh, 200×60, no GPU | CPU, ms per second | 32.9 | 16.1 | 12.3 | 1.99 | 0.78 |
+| | Mean draw, µs | 11,029 | 2,340 | 965 | 4.79 | 0.41 |
+| | PSS, MiB | 16.22 | 3.10 | 3.07 | 5.24 | 1.00 |
+| 2 s refresh, 200×60, 4 GPUs | CPU, ms per second | 37.1 | 20.1 | 15.1 | 1.87 | 0.76 |
+| | PSS, MiB | 31.95 | 18.74 | 18.68 | 1.70 | 1.00 |
+| 100 ms refresh, 120×40, no GPU | CPU, ms per second | 338 | 247 | 193 | 1.37 | 0.78 |
+| | Refreshes per second | 6.0 | 10 | 10 | | |
+| | PSS, MiB | 16.17 | 2.72 | 3.16 | 5.93 | 1.16 |
+| 100 ms refresh, 120×40, 4 GPUs | CPU, ms per second | 322 | 324 | 267 | 1.00 | 0.83 |
+| | Refreshes per second | 4.5 | 10 | 10 | | |
+| 20 keys/s, 120×40, no GPU | CPU, ms per second | 265 | 38.5 | 24.5 | 6.87 | 0.63 |
+| Startup, 120×40, no GPU | First output byte, ms | 161 | 2.53 | 3.65 | 65 | 1.46 |
+| | Complete first frame, ms | 165 | 5.11 | 4.42 | 33 | 0.87 |
+| Size on disk | KiB | 196, plus Python | 1,188 | 1,341 | | 1.13 |
 
 Ratios are medians of paired runs. In an earlier check, Rust against itself varied by about ±2% in
-the median and ±10% in single runs. The first-frame ratios of single launches ranged from 0.72 to
-1.79, so treat the startup difference as slight. Compare the ratios, not the raw CPU times, between
-runs: the processor's clock speed changes with load.
+the median and ±10% in single runs. The Blood / Rust first-frame ratios of single launches ranged from
+0.43 to 1.94, so treat that startup difference as slight. Compare the ratios, not the raw CPU times,
+between runs: the processor's clock speed changes with load.
+
+The Python app differs in ways that affect its numbers:
+
+- **It waits a full interval after each refresh finishes.** At 100 ms it falls behind, so its CPU figures
+  there cover less work. Per refresh it used about 2.3 times as much CPU as Rust without GPUs.
+- **It redraws once per refresh.** Rust and Blood also redraw every second for the clock.
+- **It takes a full sample before its first frame.** Rust and Blood draw first and fill in the readings.
+- **Its screens are similar, not identical.**
+
+Its memory figure includes the Python interpreter, measured with a private copy so that other Python
+programs don't lower it.
+
+### Why Rust and Blood differ
 
 **This compares two programs, not two languages.** Known causes of the gap:
 
