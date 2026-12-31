@@ -1,0 +1,260 @@
+/// The drawing core: patch-style text over a `terminal.Grid`, titled panels, badges, layout.
+namespace pybtop
+
+/// Text style. `bg` keeps the cell's background when absent, and bold is only ever added, so
+/// text laid over a selected row keeps the row's look.
+@derive(Copy)
+pub struct Ink {
+    fg: terminal.Color
+    bold: bool = false
+    bg: Option<terminal.Color> = .None
+}
+
+pub fn ink(fg: terminal.Color) -> Ink { Ink { fg } }
+pub fn bold(fg: terminal.Color) -> Ink { Ink { fg, bold: true } }
+
+pub fn row(a: Rect, y: u64) -> Rect { rect(a.x, a.y + min(y, a.h), a.w, if y < a.h { 1 } else { 0 }) }
+pub fn cols(a: Rect, x: u64, w: u64) -> Rect {
+    let from = min(x, a.w)
+    rect(a.x + from, a.y, min(w, a.w - from), a.h)
+}
+pub fn right(a: Rect, w: u64) -> Rect { cols(a, sat_sub(a.w, w), w) }
+pub fn take_top(mut a: Rect, height: u64) -> Rect {
+    let top = rect(a.x, a.y, a.w, min(height, a.h))
+    a.y += top.h
+    a.h -= top.h
+    top
+}
+
+pub struct Ui {
+    g: terminal.Grid
+    hits: Vec<Hit>
+    p: Palette
+}
+
+pub fn Ui.new(w: u64, h: u64) -> Ui {
+    Ui { g: terminal.new_grid(w, h), hits: [], p: Palette.new(false) }
+}
+
+pub fn Ui.area(ui: Ui) -> Rect { rect(0, 0, ui.g.cols, ui.g.rows) }
+
+/// Draws `s` on the first row of `a`, cut at its right edge, patching each cell's own style.
+pub fn Ui.text(mut ui: Ui, a: Rect, s: str, style: Ink) {
+    if a.is_empty() || a.x >= ui.g.cols || a.y >= ui.g.rows { return }
+    let end = min(a.right(), ui.g.cols)
+    // No text is wider than its bytes, so only these cells can differ from the first.
+    let first = terminal.cell(ui.g, a.x, a.y)
+    let attr = terminal.unpack_attr(first.a).bits
+    let bg = terminal.unpack_bg_raw(first.b)
+    for x in a.x + 1..min(end, a.x + s.len()) {
+        let c = terminal.cell(ui.g, x, a.y)
+        if terminal.unpack_attr(c.a).bits != attr || terminal.unpack_bg_raw(c.b) != bg {
+            ui.text_mixed(a.x, end, a.y, s, style)
+            return
+        }
+    }
+    let _ = terminal.put_str_range(mut ui.g, a.x, a.y, end - a.x, s, 0, s.len(), style.over(terminal.unpack_style(first.a, first.b)))
+}
+
+priv fn Ink.over(style: Ink, old: terminal.Style) -> terminal.Style {
+    terminal.Style {
+        fg: style.fg,
+        bg: style.bg ?? old.bg,
+        attr: if style.bold { terminal.attr_with(old.attr, terminal.ATTR_BOLD) } else { old.attr },
+    }
+}
+
+/// `Ui.text` over cells that do not share one background and weight.
+priv fn Ui.text_mixed(mut ui: Ui, from: u64, end: u64, y: u64, s: str, style: Ink) {
+    let x = from
+    let at: u64 = 0
+    while at < s.len() && x < end {
+        let next = std.text.next_grapheme(s, at)
+        let look = style.over(terminal.cell_style(ui.g, x, y))
+        let after = terminal.put_str_range(mut ui.g, x, y, end - x, s, at, next, look)
+        if after == x && width(s[at..next]) > 0 { return }
+        x = after
+        at = next
+    }
+}
+
+/// One scalar at a cell, keeping its background and attributes.
+pub fn Ui.glyph(mut ui: Ui, x: u64, y: u64, c: u32, fg: terminal.Color) {
+    if x >= ui.g.cols || y >= ui.g.rows { return }
+    let look = terminal.cell_style(ui.g, x, y)
+    look.fg = fg
+    terminal.put_char(mut ui.g, x, y, std.text.Char(c), look)
+}
+
+/// Restyles a whole rectangle, blanking it.
+pub fn Ui.fill(mut ui: Ui, a: Rect, fg: terminal.Color, bg: terminal.Color, strong: bool) {
+    let attr = if strong { terminal.ATTR_BOLD } else { terminal.ATTR_NONE }
+    terminal.fill_rect(mut ui.g, terminal.rect(a.x, a.y, a.w, a.h), std.text.Char(32), terminal.style_full(fg, bg, attr))
+}
+
+pub fn Ui.symbol(ui: Ui, x: u64, y: u64) -> u32 {
+    if x >= ui.g.cols || y >= ui.g.rows { return 0 }
+    terminal.unpack_glyph(terminal.cell(ui.g, x, y).a)
+}
+
+pub fn Ui.hit(mut ui: Ui, area: Rect, action: Action) { ui.hits.push(Hit { area, action }) }
+
+pub fn Ui.button(mut ui: Ui, a: Rect, label: str, action: Action, color: terminal.Color) {
+    let target = cols(row(a, 0), 0, width(label))
+    if !target.is_empty() && target.w == width(label) {
+        ui.text(target, label, bold(color))
+        ui.hit(target, action)
+    }
+}
+
+/// A clickable `┐label┌` tab on a border (`┘label└` on a bottom one), `key` highlighted.
+pub fn Ui.badge(mut ui: Ui, a: Rect, label: str, key: u32, border: terminal.Color, bottom: bool) {
+    let w = width(label)
+    if a.is_empty() || a.w < w + 2 { return }
+    let p = ui.p
+    let edge = row(a, 0)
+    let inside = cols(edge, 1, w)
+    ui.text(edge, if bottom { "┘" } else { "┐" }, ink(border))
+    ui.text(inside, label, ink(p.title))
+    let letter = std.text.from_scalar(key)
+    let at = label.find(letter) ?? std.u64.MAX
+    if at != std.u64.MAX {
+        ui.text(cols(inside, width(label[0..at]), w), letter, bold(p.hot))
+    }
+    ui.text(cols(edge, w + 1, 1), if bottom { "└" } else { "┌" }, ink(border))
+    ui.hit(inside, .Key(key))
+}
+
+/// Draws a rounded box and its title tab, and answers the area inside. `key` is `'1'`..`'4'`.
+pub fn Ui.panel(mut ui: Ui, a: Rect, label: str, key: u32, color: terminal.Color) -> Rect {
+    if a.is_empty() { return a }
+    ui.frame(a, color)
+    if !label.is_empty() {
+        let p = ui.p
+        let digit = match key { '1' => "¹", '2' => "²", '3' => "³", '4' => "⁴", _ => "" }
+        let edge = cols(row(a, 0), 2, sat_sub(a.w, 3))
+        ui.badge(edge, "$digit$label", key, color, false)
+        ui.text(cols(edge, 1, 1), digit, bold(p.hot))
+        ui.text(cols(edge, 1 + width(digit), width(label)), label, bold(p.title))
+    }
+    rect(a.x + 1, a.y + 1, sat_sub(a.w, 2), sat_sub(a.h, 2))
+}
+
+/// The rounded border alone.
+pub fn Ui.frame(mut ui: Ui, a: Rect, color: terminal.Color) {
+    let x1 = a.right() - 1
+    let y1 = a.bottom() - 1
+    for x in a.x..a.right() {
+        ui.glyph(x, a.y, '─', color)
+        ui.glyph(x, y1, '─', color)
+    }
+    for y in a.y..a.bottom() {
+        ui.glyph(a.x, y, '│', color)
+        ui.glyph(x1, y, '│', color)
+    }
+    // This order decides which corner a one-row or one-column box keeps.
+    ui.glyph(x1, y1, '╯', color)
+    ui.glyph(x1, a.y, '╮', color)
+    ui.glyph(a.x, y1, '╰', color)
+    ui.glyph(a.x, a.y, '╭', color)
+}
+
+/// CPU, memory, network and process boxes. Enough rows stay for the lower controls even on hosts
+/// with more GPUs than the terminal can show.
+pub fn layout(area: Rect, d: Dashboard) -> [Rect; 4] {
+    let cpu = d.panels[0]
+    let mem = d.panels[1]
+    let net = d.panels[2]
+    let proc = d.panels[3]
+    let body = area
+    let boxes: [Rect; 4] = [Rect {}; 4]
+    let net_h: u64 = if mem && net { area.h - div_ceil(area.h * 68, 100) } else { 0 }
+    if cpu {
+        let gpu = if d.show_gpu { min(d.gpus.len(), area.h) } else { 0 }
+        let min_lower = max(if mem && net { net_h + 5 } else { 0 }, if proc { 12 } else { 6 })
+        let height = if mem || net || proc {
+            min(max(div_ceil(area.h * 32, 100), 8) + gpu, area.h - min_lower)
+        } else {
+            area.h
+        }
+        if d.cpu_bottom {
+            body.h -= height
+            boxes[0] = rect(body.x, body.bottom(), body.w, height)
+        } else {
+            boxes[0] = take_top(mut body, height)
+        }
+    }
+    if proc {
+        let side: u64 = if mem || net { (area.w * 45 + 50) / 100 } else { 0 }
+        let proc_w = area.w - side
+        if d.proc_left {
+            boxes[3] = cols(body, 0, proc_w)
+            body = right(body, side)
+        } else {
+            boxes[3] = right(body, proc_w)
+            body.w = side
+        }
+    }
+    if mem && net {
+        if d.mem_below_net {
+            boxes[2] = take_top(mut body, net_h)
+            boxes[1] = body
+        } else {
+            boxes[1] = take_top(mut body, body.h - net_h)
+            boxes[2] = body
+        }
+    } else if mem {
+        boxes[1] = body
+    } else if net {
+        boxes[2] = body
+    }
+    boxes
+}
+
+/// Draws one frame of the dashboard into `ui.g` and leaves its click targets in `d.targets`.
+pub fn Ui.draw(mut ui: Ui, mut d: Dashboard) {
+    std.mem.swap(mut ui.hits, mut d.targets)
+    ui.hits.clear()
+    d.page = 0
+    ui.p = Palette.new(d.low_color)
+    terminal.clear(mut ui.g)
+    terminal.hide_cursor(mut ui.g)
+    ui.dashboard(mut d)
+    std.mem.swap(mut ui.hits, mut d.targets)
+}
+
+priv fn Ui.dashboard(mut ui: Ui, mut d: Dashboard) {
+    let area = ui.area()
+    let p = ui.p
+    ui.fill(area, p.main, p.back, false)
+    if area.w < 80 || area.h < 24 {
+        ui.text(row(area, area.h / 2), "Resize to 80×24 or larger  ·  q quit", ink(p.title))
+        return
+    }
+    let boxes = layout(area, d)
+    if !boxes[0].is_empty() { ui.cpu(boxes[0], d) }
+    if !boxes[1].is_empty() { ui.memory(boxes[1], d) }
+    if !boxes[2].is_empty() { ui.network(boxes[2], d) }
+    if !boxes[3].is_empty() { ui.processes(boxes[3], mut d) }
+    if !(d.panels[0] || d.panels[1] || d.panels[2] || d.panels[3]) {
+        ui.text(
+            cols(row(area, area.h / 2), area.w / 2 - 29, 58),
+            "No boxes shown!  1 cpu   2 mem   3 net   4 proc   ? help",
+            ink(p.title),
+        )
+    }
+    if !d.status.is_empty() {
+        ui.text(
+            cols(row(area, area.h - 1), 1, area.w - 2),
+            d.status,
+            Ink { fg: p.title, bold: true, bg: .Some(p.selected_bg) },
+        )
+    } else if d.paused && !d.editing {
+        let hint = " PAUSED · w resume "
+        let w = width(hint)
+        let spot = cols(row(area, 0), area.w / 2 - w / 2, w)
+        ui.text(spot, hint, Ink { fg: p.selected_fg, bold: true, bg: .Some(p.selected_bg) })
+        // First, so it wins over the border controls under it.
+        ui.hits.insert(0, Hit { area: spot, action: .Key('w') }) ?? ()
+    }
+}

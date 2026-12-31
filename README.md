@@ -10,6 +10,8 @@ It uses only the Python standard library (plus `ctypes` for NVIDIA NVML).
 
 Prefer a native executable? The [Rust port](rust/) runs independently of Python on Linux and macOS. Build once with
 `cargo build --release --locked --manifest-path rust/Cargo.toml`, then run `./rust/target/release/pybtop-rs`.
+The [Blood fork](blood/) draws the same screens on x86-64 Linux; build it with
+`cd blood && blood build -o pybtop-blood`.
 
 See [docs/REVERSE_ENGINEERING.md](docs/REVERSE_ENGINEERING.md) for how the behaviour was derived,
 what was verified, and what is not reproduced.
@@ -100,6 +102,32 @@ tests/                pytest unit tests (parsers, arithmetic, layout, graph/huma
 ```sh
 python3 -m pytest -q tests
 ```
+
+## Rust and Blood performance
+
+<!-- metrics:start -->
+> **Provisional.** Measured on 31 December 2026 with Rust at `c78ddbe`, before macOS support. Another
+> program was using much of the CPU during the 20 keys/s runs. Fresh numbers will replace these.
+
+| | Rust | Blood | Blood / Rust |
+|---|---:|---:|---:|
+| CPU, 2 s refresh | 14.5 ms/s | 11.8 ms/s | 0.82 |
+| CPU, 2 s refresh, 4 GPUs | 18.7 ms/s | 15.8 ms/s | 0.84 |
+| CPU, 100 ms refresh | 248 ms/s | 199 ms/s | 0.80 |
+| CPU, 20 keys/s | 26.1 ms/s | 17.6 ms/s | 0.68 |
+| Mean time to draw a frame | 1,284 µs | 664 µs | 0.52 |
+| Memory (PSS), 120×40 terminal | 2.45 MiB | 2.79 MiB | 1.14 |
+| Memory (PSS), 200×60 terminal | 3.07 MiB | 3.01 MiB | 0.99 |
+| Memory (PSS), 4 GPUs | 18.02 MiB | 18.41 MiB | 1.02 |
+| Startup to complete first frame | 5.55 ms | 4.97 ms | 0.89 |
+| Binary size | 1,180 KiB | 1,341 KiB | 1.14 |
+<!-- metrics:end -->
+
+Lower is better. Medians from both running at the same time on a 36-thread Xeon W-2295 with about 640
+processes, in a 120×40 terminal at a 2 s refresh without GPUs unless noted. The two programs use
+different terminal libraries and read `/proc` differently, so this doesn't compare the languages
+themselves. See [the method, causes and noise](blood/README.md#rust-and-blood-compared), or rerun it with
+`python3 blood/bench/compare.py`.
 
 ## Known differences from btop
 

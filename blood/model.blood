@@ -1,0 +1,255 @@
+/// Samples, histories and the dashboard state every panel reads.
+namespace pybtop
+
+pub struct System {
+    cpu_name: str = ""
+    cpu: f64 = 0.0
+    cores: Vec<f64> = []
+    freq_mhz: u64 = 0
+    temp_c: Option<f64> = .None
+    battery: Option<str> = .None
+    load: [f64; 3] = [0.0; 3]
+    uptime: u64 = 0
+    mem_total: u64 = 0
+    mem_used: u64 = 0
+    mem_cached: u64 = 0
+    mem_available: u64 = 0
+    mem_free: u64 = 0
+    swap_total: u64 = 0
+    swap_used: u64 = 0
+    disks: Vec<Disk> = []
+    networks: Vec<Network> = []
+}
+
+pub struct Disk {
+    mount: str = ""
+    total: u64 = 0
+    used: u64 = 0
+    read_bps: u64 = 0
+    write_bps: u64 = 0
+    busy: Option<u64> = .None
+}
+
+pub struct Network {
+    name: str = ""
+    ip: str = ""
+    rx: u64 = 0
+    tx: u64 = 0
+    down_bps: u64 = 0
+    up_bps: u64 = 0
+}
+
+pub struct Gpu {
+    name: str = ""
+    utilization: Option<u32> = .None
+    temp_c: Option<u32> = .None
+    mem_used: u64 = 0
+    mem_total: u64 = 0
+    power_w: Option<f64> = .None
+}
+
+/// A process instance: the start time tells a reused PID apart.
+@derive(Copy, Eq, Hash)
+pub struct ProcId {
+    pid: i32
+    start: u64
+}
+
+pub struct Process {
+    pid: i32 = 0
+    ppid: i32 = 0
+    start: u64 = 0
+    name: str = ""
+    command: str = ""
+    user: str = ""
+    state: u8 = 0
+    threads: u64 = 0
+    nice: i32 = 0
+    rss: u64 = 0
+    cpu: f64 = 0.0
+    cpu_history: CpuHistory = CpuHistory {}
+    cumulative: f64 = 0.0
+    elapsed: u64 = 0
+    kernel: bool = false
+}
+
+pub fn Process.id(p: Process) -> ProcId { ProcId { pid: p.pid, start: p.start } }
+
+/// The ten whole-percent samples behind five braille cells, oldest first and right-aligned.
+@derive(Copy)
+pub struct CpuHistory {
+    samples: [u8; 10] = [0; 10]
+    len: u8 = 0
+}
+
+pub fn CpuHistory.push(mut h: CpuHistory, percent: f64) {
+    for i in 0..9u64 { h.samples[i] = h.samples[i + 1] }
+    h.samples[9] = std.f64.round(percent).to_u8()
+    if h.len < 10 { h.len += 1 }
+}
+
+/// Sample `i` counted back from the newest.
+pub fn CpuHistory.newest(h: CpuHistory, i: u64) -> Option<u64> {
+    if i < h.len.to_u64() { .Some(h.samples[9 - i].to_u64()) } else { .None }
+}
+
+/// A bounded sample history that drops its oldest value when full.
+pub struct Series {
+    items: std.VecDeque<u64> = std.VecDeque.new<u64>()
+}
+
+pub fn Series.push(mut s: Series, value: u64, limit: u64) {
+    if s.items.len() >= limit { let _ = s.items.pop_front() }
+    s.items.push_back(value)
+}
+pub fn Series.len(s: Series) -> u64 { s.items.len() }
+pub fn Series.clear(mut s: Series) { s.items.clear() }
+
+/// Sample `i` counted back from the newest.
+pub fn Series.newest(s: Series, i: u64) -> Option<u64> {
+    let n = s.items.len()
+    if i >= n { return .None }
+    if s.items.get(n - 1 - i) is .Some(v) { .Some(v) } else { .None }
+}
+
+pub fn Series.peak(s: Series) -> u64 {
+    let top: u64 = 0
+    for i in 0..s.items.len() {
+        if s.items.get(i) is .Some(v) && v > top { top = v }
+    }
+    top
+}
+
+@derive(Copy, Eq)
+pub enum Sort { Pid, Program, Command, Threads, User, Memory, Cpu, Lazy }
+
+pub const SORTS: [Sort; 8] = [.Pid, .Program, .Command, .Threads, .User, .Memory, .Cpu, .Lazy]
+
+pub fn Sort.label(s: Sort) -> str {
+    match s {
+        .Pid => "pid",
+        .Program => "program",
+        .Command => "arguments",
+        .Threads => "threads",
+        .User => "user",
+        .Memory => "memory",
+        .Cpu => "cpu direct",
+        .Lazy => "cpu lazy",
+    }
+}
+
+pub fn Sort.index(s: Sort) -> u64 {
+    for i in 0..8u64 {
+        if SORTS[i] == s { return i }
+    }
+    7
+}
+
+@derive(Copy)
+pub struct ProcessRow {
+    index: u64 = 0
+    depth: u64 = 0
+    has_children: bool = false
+    collapsed: bool = false
+    rss: u64 = 0
+    cpu: f64 = 0.0
+    threads: u64 = 0
+}
+
+pub struct History {
+    cpu: Series = Series {}
+    cores: Vec<Series> = []
+    gpus: Vec<Series> = []
+    temp: Series = Series {}
+    detail_mem: Series = Series {}
+    disk_busy: Map<str, Series> = Map.new()
+    mem: Series = Series {}
+    available: Series = Series {}
+    free: Series = Series {}
+    cached: Series = Series {}
+    down: Series = Series {}
+    up: Series = Series {}
+}
+
+@derive(Copy, Eq)
+pub struct Rect {
+    x: u64 = 0
+    y: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+}
+
+pub fn rect(x: u64, y: u64, w: u64, h: u64) -> Rect { Rect { x, y, w, h } }
+pub fn Rect.right(a: Rect) -> u64 { a.x + a.w }
+pub fn Rect.bottom(a: Rect) -> u64 { a.y + a.h }
+pub fn Rect.is_empty(a: Rect) -> bool { a.w == 0 || a.h == 0 }
+pub fn Rect.holds(a: Rect, x: u64, y: u64) -> bool {
+    x >= a.x && x < a.x + a.w && y >= a.y && y < a.y + a.h
+}
+
+/// What a click on a target does. `Key.c` is an ASCII or Unicode scalar.
+@derive(Copy, Eq)
+pub enum Action {
+    Key { c: u32 }
+    SortBy { by: Sort }
+    Row { index: u64 }
+    Detail
+    HideDetail
+    Left
+    Right
+    ClearFilter
+    Scroll { start: u64 }
+    Interval { increase: bool }
+}
+
+@derive(Copy)
+pub struct Hit {
+    area: Rect
+    action: Action
+}
+
+pub struct Dashboard {
+    system: System = System {}
+    gpus: Vec<Gpu> = []
+    processes: Vec<Process> = []
+    rows: Vec<ProcessRow> = []
+    history: History = History {}
+    network: u64 = 0
+    selected: u64 = 0
+    scroll: u64 = 0
+    page: u64 = 0
+    detail: Option<ProcId> = .None
+    query: str = ""
+    editing: bool = false
+    /// Byte offset into `query`, always on a character boundary.
+    filter_cursor: u64 = 0
+    sort: Sort = .Lazy
+    reverse: bool = false
+    tree: bool = false
+    per_core: bool = false
+    mem_bytes: bool = false
+    /// CPU, memory, network, processes.
+    panels: [bool; 4] = [false; 4]
+    preset: Option<u64> = .None
+    clock: str = ""
+    cpu_bottom: bool = false
+    proc_left: bool = false
+    mem_below_net: bool = false
+    show_gpu: bool = false
+    show_disks: bool = false
+    io_mode: bool = false
+    net_auto: bool = false
+    net_sync: bool = false
+    /// Received and sent totals subtracted from the display.
+    zero_rx: u64 = 0
+    zero_tx: u64 = 0
+    interval: u64 = 0
+    paused: bool = false
+    low_color: bool = false
+    status: str = ""
+    targets: Vec<Hit> = []
+}
+
+pub fn Dashboard.cpu_scale(d: Dashboard) -> u64 {
+    if d.per_core { std.num.max<u64>(d.system.cores.len(), 1) } else { 1 }
+}

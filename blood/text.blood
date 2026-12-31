@@ -1,0 +1,126 @@
+/// Byte-level field parsing and number formatting shared by the samplers and the panels.
+namespace pybtop
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// The next run of non-space bytes at or after `at`, moving `at` past it.
+pub fn next_field(d: [u8], mut at: u64) -> Option<[u8]> from { d } {
+    let i = at
+    while i < d.len() && is_blank(d[i]) { i += 1 }
+    let start = i
+    while i < d.len() && !is_blank(d[i]) { i += 1 }
+    at = i
+    if i > start { .Some(d[start..i]) } else { .None }
+}
+
+/// Skips `n` fields, then answers the next one (Rust's `Iterator::nth`).
+pub fn nth_field(d: [u8], mut at: u64, n: u64) -> Option<[u8]> from { d } {
+    for _ in 0..n {
+        if next_field(d, mut at) is .None { return .None }
+    }
+    next_field(d, mut at)
+}
+
+/// Whole-slice decimal parse; `None` on an empty slice, any other byte, or overflow.
+pub fn parse_num(d: [u8]) -> Option<u64> {
+    if d.len() == 0 || d.len() > 20 { return .None }
+    let at: u64 = 0
+    let n = try { std.bytes.parse_u64(d, 10, mut at)? } catch {
+        std.Malformed { .. } => { return .None },
+        std.Overflow {} => { return .None },
+    }
+    if at == d.len() { .Some(n) } else { .None }
+}
+
+pub fn parse_int(d: [u8]) -> Option<i64> {
+    if d.len() > 1 && d[0] == '-' {
+        if parse_num(d[1..]) is .Some(n) && n <= 0x7fff_ffff_ffff_ffff { .Some(-(n.to_i64())) } else { .None }
+    } else if parse_num(d) is .Some(n) && n <= 0x7fff_ffff_ffff_ffff {
+        .Some(n.to_i64())
+    } else {
+        .None
+    }
+}
+
+/// Display-safe text: controls and invisible direction marks become `?`, other blanks a space.
+/// `nul_space` also turns NUL into a space (argument lists).
+pub fn printable(d: [u8], nul_space: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    if std.bytes.is_ascii(d) {
+        for b in d {
+            out.push_byte(if b == 0 && nul_space { ' ' } else if b < 32 || b == 127 { '?' } else { b })
+        }
+    } else {
+        for c in std.text.from_utf8_lossy(d).chars() {
+            let u: u32 = c
+            let shown: u32 = if u == 0 && nul_space {
+                ' '
+            } else if u < 32 || (u >= 0x7f && u < 0xa0) || (u == 0x61c && nul_space)
+                || (u >= 0x200b && u <= 0x200f) || (u >= 0x2028 && u <= 0x202e)
+                || (u >= 0x2060 && u <= 0x206f) || u == 0xfeff {
+                '?'
+            } else if std.text.is_whitespace(c) {
+                ' '
+            } else {
+                u
+            }
+            let _ = out.push_scalar(shown)
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn sat_sub(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+pub fn sat_add(a: u64, b: u64) -> u64 { if a > std.u64.MAX - b { std.u64.MAX } else { a + b } }
+pub fn sat_mul(a: u64, b: u64) -> u64 { if b != 0 && a > std.u64.MAX / b { std.u64.MAX } else { a * b } }
+pub fn div_ceil(a: u64, b: u64) -> u64 { a / b + (if a % b == 0 { 0 } else { 1 }) }
+pub fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+/// `x` to `decimals` places, rounding ties to even as Rust's formatter does.
+pub fn fixed(x: f64, decimals: u8) -> str {
+    let s = ""
+    s.push_f64_ties_even(x, decimals)
+    s
+}
+
+pub fn pad_left(s: str, width: u64) -> str {
+    let out = ""
+    out.push_pad_start(s, width, std.text.Char(32))
+    out
+}
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let out = ""
+    out.push_pad_end(s, width, std.text.Char(32))
+    out
+}
+
+pub fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Rounded percentage of `part`, 0 for an unknown total.
+pub fn percent(part: u64, total: u64) -> f64 {
+    if total == 0 { 0.0 } else { part.to_f64() * 100.0 / total.to_f64() }
+}
+
+/// `1.5G`, `120M`, `12B`: the Rust port's `bytes`.
+pub fn short_bytes(n: u64) -> str {
+    let units: [str; 7] = ["B", "K", "M", "G", "T", "P", "E"]
+    let v = n.to_f64()
+    let i: u64 = 0
+    while v >= 1024.0 && i < 6 {
+        v = v / 1024.0
+        i += 1
+    }
+    let s = fixed(v, if v < 100.0 && i > 0 { 1 } else { 0 })
+    s.push(units[i])
+    s
+}
+
+/// `HH:MM:SS`, with a leading `Nd ` from one day up.
+pub fn elapsed_text(s: u64) -> str {
+    let time = "${two(s / 3600 % 24)}:${two(s / 60 % 60)}:${two(s % 60)}"
+    if s < 86400 { time } else { "${s / 86400}d $time" }
+}
+
+pub fn width(s: str) -> u64 { std.text.str_width(s) }

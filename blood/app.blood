@@ -1,0 +1,642 @@
+/// Application state: applies samples and input events to the dashboard, menus and signals.
+namespace pybtop
+
+@derive(Copy, Eq)
+pub enum Key {
+    Char { c: u32 }
+    Enter
+    Esc
+    Up
+    Down
+    Left
+    Right
+    PageUp
+    PageDown
+    Home
+    End
+    Backspace
+    Delete
+    F1
+    F2
+    /// Ctrl+U, which only the filter line takes.
+    ClearLine
+    Other
+}
+
+pub enum Input {
+    Press { key: Key }
+    /// Ctrl+C.
+    Interrupt
+    Paste { text: str }
+    Click { x: u64, y: u64 }
+    WheelUp
+    WheelDown
+    Resize
+}
+
+pub enum Modal {
+    None
+    Menu
+    Help
+    Options
+    /// A signal number being typed for the process `id`.
+    Signal { id: ProcId, name: str, typed: str }
+    Confirm { id: ProcId, name: str, signal: i32 }
+}
+
+/// An options row and the key that toggles it.
+pub struct OptionRow {
+    name: str
+    key: u32
+}
+
+pub const OPTIONS: [OptionRow; 10] = [
+    OptionRow { name: "Update interval", key: '+' },
+    OptionRow { name: "Show disks", key: 'd' },
+    OptionRow { name: "Disk I/O", key: 'i' },
+    OptionRow { name: "Show GPUs", key: '5' },
+    OptionRow { name: "Tree view", key: 'e' },
+    OptionRow { name: "Reverse order", key: 'r' },
+    OptionRow { name: "Per-core CPU", key: 'c' },
+    OptionRow { name: "Memory in bytes", key: '%' },
+    OptionRow { name: "Hide kernel threads", key: 'K' },
+    OptionRow { name: "Basic colors", key: 'L' },
+]
+
+priv const HISTORY: u64 = 360
+priv const CORE_HISTORY: u64 = 40
+priv const MAX_QUERY: u64 = 4096
+priv const STATUS_NS: u64 = 3_000_000_000
+priv const NOT_FOUND: u64 = std.u64.MAX
+
+pub struct App {
+    settings: Settings
+    modal: Modal = .None
+    /// The highlighted row of the menu or the options.
+    choice: u64 = 0
+    modal_area: Rect = Rect {}
+    quit: bool = false
+    /// When the status line goes away, on the `std.perf.now_ns` clock.
+    expires: Option<u64> = .None
+    collapsed: Set<i32> = Set.new()
+    /// What Esc in the filter line restores.
+    old_query: str = ""
+    old_selection: Option<ProcId> = .None
+    old_scroll: u64 = 0
+}
+
+pub fn App.new(move settings: Settings) -> App { App { settings } }
+
+priv fn app_find_network(nets: Vec<Network>, name: str) -> u64 {
+    for i in 0..nets.len() {
+        if nets[i].name == name { return i }
+    }
+    NOT_FOUND
+}
+
+/// The configured interface, else the one shown now, else the first with an address, else the
+/// first that is not the loopback.
+priv fn app_pick_network(old: Dashboard, nets: Vec<Network>, iface: str) -> u64 {
+    let found = app_find_network(nets, iface)
+    if found != NOT_FOUND { return found }
+    if old.network < old.system.networks.len() {
+        found = app_find_network(nets, old.system.networks[old.network].name)
+        if found != NOT_FOUND { return found }
+    }
+    for i in 0..nets.len() {
+        if nets[i].name != "lo" && !nets[i].ip.is_empty() { return i }
+    }
+    for i in 0..nets.len() {
+        if nets[i].name != "lo" { return i }
+    }
+    0
+}
+
+priv fn app_same_network(a: Vec<Network>, i: u64, b: Vec<Network>, j: u64) -> bool {
+    if i < a.len() && j < b.len() { a[i].name == b[j].name } else { i >= a.len() && j >= b.len() }
+}
+
+priv fn app_resize(mut all: Vec<Series>, n: u64) {
+    all.truncate(n)
+    for _ in all.len()..n { all.push(Series {}) }
+}
+
+priv fn app_whole(x: f64) -> u64 { std.f64.round(x).to_u64() }
+
+pub fn App.on_system(mut a: App, move s: System) {
+    let rescale = a.settings.d.per_core && a.settings.d.system.cores.len() != s.cores.len()
+    let index = app_pick_network(a.settings.d, s.networks, a.settings.iface)
+    if !app_same_network(a.settings.d.system.networks, a.settings.d.network, s.networks, index) {
+        app_reset_network(mut a.settings.d)
+    }
+    a.settings.d.network = index
+    a.settings.d.system = move s
+    app_record(mut a.settings.d.history, a.settings.d.system, index)
+    if rescale {
+        let id = a.selected_id()
+        a.rebuild_at(id)
+    }
+}
+
+priv fn app_record(mut h: History, s: System, network: u64) {
+    h.disk_busy.retain { mount, _ =>
+        s.disks.any { disk => disk.busy.is_some() && disk.mount == mount }
+    }
+    for disk in s.disks {
+        if disk.busy is .Some(busy) {
+            let _ = h.disk_busy.update_or_insert_str(
+                disk.mount,
+                { =>
+                    let fresh = Series {}
+                    fresh.push(busy, HISTORY)
+                    fresh
+                },
+                { mut old => old.push(busy, HISTORY) },
+            )
+        }
+    }
+    app_resize(mut h.cores, s.cores.len())
+    for i in 0..s.cores.len() { h.cores[i].push(app_whole(s.cores[i]), CORE_HISTORY) }
+    let total = max(s.mem_total, 1)
+    h.cpu.push(app_whole(s.cpu), HISTORY)
+    h.temp.push(app_whole(s.temp_c ?? 0.0), HISTORY)
+    h.mem.push(app_whole(percent(s.mem_used, total)), HISTORY)
+    h.available.push(app_whole(percent(s.mem_available, total)), HISTORY)
+    h.cached.push(app_whole(percent(s.mem_cached, total)), HISTORY)
+    h.free.push(app_whole(percent(s.mem_free, total)), HISTORY)
+    let known = network < s.networks.len()
+    h.down.push(if known { s.networks[network].down_bps } else { 0 }, HISTORY)
+    h.up.push(if known { s.networks[network].up_bps } else { 0 }, HISTORY)
+}
+
+pub fn App.on_gpus(mut a: App, move g: Vec<Gpu>) {
+    app_resize(mut a.settings.d.history.gpus, g.len())
+    for i in 0..g.len() {
+        a.settings.d.history.gpus[i].push((g[i].utilization ?? 0).to_u64(), HISTORY)
+    }
+    a.settings.d.gpus = move g
+}
+
+pub fn App.selected_id(a: App) -> Option<ProcId> {
+    if a.settings.d.selected < a.settings.d.rows.len() {
+        .Some(a.settings.d.processes[a.settings.d.rows[a.settings.d.selected].index].id())
+    } else {
+        .None
+    }
+}
+
+pub fn App.on_processes(mut a: App, move p: Vec<Process>) {
+    let id = a.selected_id()
+    if a.collapsed.len() > 0 {
+        let live: Set<ProcId> = Set.new()
+        for one in p { let _ = live.insert(one.id()) }
+        let kept: Set<i32> = Set.new()
+        for old in a.settings.d.processes {
+            if a.collapsed.contains(old.pid) && live.contains(old.id()) { let _ = kept.insert(old.pid) }
+        }
+        a.collapsed = move kept
+    }
+    a.settings.d.processes = move p
+    if a.settings.d.detail is .Some(shown) {
+        for i in 0..a.settings.d.processes.len() {
+            if a.settings.d.processes[i].id() == shown {
+                let rss = a.settings.d.processes[i].rss
+                a.settings.d.history.detail_mem.push(rss, HISTORY)
+                break
+            }
+        }
+    }
+    a.rebuild_at(id)
+}
+
+/// Rebuilds the rows and selects the process `id` again if it is still listed.
+priv fn App.rebuild_at(mut a: App, id: Option<ProcId>) {
+    rebuild(mut a.settings.d, a.collapsed, a.settings.hide_kernel)
+    if id is .Some(wanted) {
+        for i in 0..a.settings.d.rows.len() {
+            if a.settings.d.processes[a.settings.d.rows[i].index].id() == wanted {
+                a.settings.d.selected = i
+                return
+            }
+        }
+    }
+}
+
+priv fn App.flash(mut a: App, move text: str) {
+    a.settings.d.status = move text
+    a.expires = .Some(std.perf.now_ns() + STATUS_NS)
+}
+
+/// Applies one event and answers whether the screen needs a redraw.
+pub fn App.input(mut a: App, move ev: Input) -> bool needs { Sys } {
+    let key: Key = match ev {
+        .Interrupt => {
+            a.quit = true
+            return true
+        },
+        .Press(key) => {
+            if key == .ClearLine && !a.settings.d.editing { return false }
+            key
+        },
+        .Paste(text) => {
+            if !a.settings.d.editing { return false }
+            a.paste(text)
+            return true
+        },
+        .Resize => { return true },
+        .WheelUp => .Up,
+        .WheelDown => .Down,
+        .Click { x, y } => match a.click(x, y) {
+            .Press(key) => key,
+            .Done => { return true },
+            .Ignored => { return false },
+        },
+    }
+    if !(a.modal is .None) {
+        a.modal_key(key)
+    } else if a.settings.d.editing {
+        a.filter_key(key)
+    } else {
+        a.dashboard_key(key)
+    }
+    true
+}
+
+/// What a click amounts to: a key press, something already done, or nothing.
+@derive(Copy)
+priv enum Clicked {
+    Press { key: Key }
+    Done
+    Ignored
+}
+
+priv fn App.click(mut a: App, x: u64, y: u64) -> Clicked {
+    if !(a.modal is .None) {
+        if !a.modal_area.holds(x, y) { return .Press(.Esc) }
+        if !(a.modal is .Menu | .Options) { return .Ignored }
+        let offset = y - a.modal_area.y
+        if offset == 0 || offset > a.choice_count() { return .Ignored }
+        a.choice = offset - 1
+        return .Press(.Enter)
+    }
+    if a.settings.d.editing { return .Press(.Esc) }
+    for hit in a.settings.d.targets {
+        if hit.area.holds(x, y) {
+            let action = hit.action
+            return a.act(action)
+        }
+    }
+    .Ignored
+}
+
+priv fn App.act(mut a: App, action: Action) -> Clicked {
+    match action {
+        .Key(c) => { return .Press(.Char(c)) },
+        .Left => { return .Press(.Left) },
+        .Right => { return .Press(.Right) },
+        .ClearFilter => { return .Press(.Delete) },
+        .Detail => { return .Press(.Enter) },
+        .Interval(increase) => app_change_interval(mut a.settings.d, increase),
+        .Scroll(start) => {
+            let rows = a.settings.d.rows.len()
+            let offset = sat_sub(a.settings.d.selected, a.settings.d.scroll)
+            a.settings.d.scroll = min(start, sat_sub(rows, a.settings.d.page))
+            a.settings.d.selected = min(a.settings.d.scroll + offset, sat_sub(rows, 1))
+        },
+        .HideDetail => {
+            a.settings.d.detail = .None
+            a.settings.d.history.detail_mem.clear()
+        },
+        .Row(index) => {
+            if index == a.settings.d.selected { return .Press(.Enter) }
+            a.settings.d.selected = min(index, sat_sub(a.settings.d.rows.len(), 1))
+        },
+        .SortBy(by) => {
+            if !a.settings.d.tree {
+                let id = a.selected_id()
+                a.settings.d.reverse = a.settings.d.sort == by && !a.settings.d.reverse
+                a.settings.d.sort = by
+                a.rebuild_at(id)
+            }
+        },
+    }
+    .Done
+}
+
+/// Replaces bytes `from..to` of the query and leaves the cursor after `with`.
+priv fn app_splice(mut d: Dashboard, from: u64, to: u64, with: str) {
+    let q = std.text.with_capacity(d.query.len() + with.len())
+    q.push(d.query[0..from])
+    q.push(with)
+    q.push(d.query[to..])
+    d.query = move q
+    d.filter_cursor = from + with.len()
+}
+
+priv fn App.paste(mut a: App, text: str) {
+    let id = a.selected_id()
+    let room = sat_sub(MAX_QUERY, a.settings.d.query.len())
+    let added = ""
+    for c in text.chars() {
+        let u: u32 = c
+        if settings_control(u) { continue }
+        let one = std.text.from_scalar(u)
+        if added.len() + one.len() > room { break }
+        added.push(one)
+    }
+    let at = a.settings.d.filter_cursor
+    app_splice(mut a.settings.d, at, at, added)
+    a.rebuild_at(id)
+}
+
+priv fn App.filter_key(mut a: App, key: Key) {
+    let id = a.selected_id()
+    let pos = a.settings.d.filter_cursor
+    let len = a.settings.d.query.len()
+    let prev = if pos > 0 { a.settings.d.query.char_start_before(pos) } else { 0 }
+    let next = if pos < len { pos + a.settings.d.query.decode_char(pos).len } else { pos }
+    match key {
+        .Enter => {
+            a.settings.d.editing = false
+            return
+        },
+        .Esc => {
+            a.settings.d.query = std.mem.replace(mut a.old_query, "")
+            a.settings.d.scroll = a.old_scroll
+            a.settings.d.editing = false
+            id = a.old_selection
+            a.old_selection = .None
+            a.old_scroll = 0
+        },
+        .Left => {
+            a.settings.d.filter_cursor = prev
+            return
+        },
+        .Right => {
+            a.settings.d.filter_cursor = next
+            return
+        },
+        .Home => {
+            a.settings.d.filter_cursor = 0
+            return
+        },
+        .End => {
+            a.settings.d.filter_cursor = len
+            return
+        },
+        .Backspace => app_splice(mut a.settings.d, prev, pos, ""),
+        .Delete => app_splice(mut a.settings.d, pos, next, ""),
+        .ClearLine => {
+            a.settings.d.query.clear()
+            a.settings.d.filter_cursor = 0
+        },
+        .Char(c) => {
+            if settings_control(c) { return }
+            let one = std.text.from_scalar(c)
+            if len + one.len() > MAX_QUERY { return }
+            app_splice(mut a.settings.d, pos, pos, one)
+        },
+        _ => { return },
+    }
+    a.rebuild_at(id)
+}
+
+priv fn App.open(mut a: App, move modal: Modal) {
+    a.choice = 0
+    a.modal = move modal
+}
+
+priv fn App.dashboard_key(mut a: App, key: Key) {
+    let id = a.selected_id()
+    let last = sat_sub(a.settings.d.rows.len(), 1)
+    let page = max(a.settings.d.page, 1)
+    match key {
+        .Char(c) => a.char_key(c, id),
+        .F1 => { a.modal = .Help },
+        .F2 => a.open(.Options),
+        .Esc => a.open(.Menu),
+        .Up => { a.settings.d.selected = sat_sub(a.settings.d.selected, 1) },
+        .Down => { a.settings.d.selected = min(a.settings.d.selected + 1, last) },
+        .PageUp => { a.settings.d.selected = sat_sub(a.settings.d.selected, page) },
+        .PageDown => { a.settings.d.selected = min(a.settings.d.selected + page, last) },
+        .Home => { a.settings.d.selected = 0 },
+        .End => { a.settings.d.selected = last },
+        .Enter => a.toggle_detail(id),
+        .Left | .Right => {
+            if a.settings.d.tree { return }
+            let step: u64 = if key == .Right { 1 } else { SORTS.len() - 1 }
+            a.settings.d.sort = SORTS[(a.settings.d.sort.index() + step) % SORTS.len()]
+            a.rebuild_at(id)
+        },
+        .Delete => {
+            a.settings.d.query.clear()
+            a.rebuild_at(id)
+        },
+        .Backspace | .ClearLine | .Other => {},
+    }
+}
+
+priv fn App.toggle_detail(mut a: App, id: Option<ProcId>) {
+    let hide = match (a.settings.d.detail, id) {
+        (.Some(shown), .Some(picked)) => shown == picked,
+        (_, .None) => true,
+        _ => false,
+    }
+    a.settings.d.detail = if hide { .None } else { id }
+    a.settings.d.history.detail_mem.clear()
+    if !hide {
+        let rss = a.settings.d.processes[a.settings.d.rows[a.settings.d.selected].index].rss
+        a.settings.d.history.detail_mem.push(rss, HISTORY)
+    }
+}
+
+priv fn App.char_key(mut a: App, c: u32, id: Option<ProcId>) {
+    match c {
+        'q' => { a.quit = true },
+        'h' | '?' => { a.modal = .Help },
+        'o' => a.open(.Options),
+        'm' => a.open(.Menu),
+        '1' | '2' | '3' | '4' => {
+            let i = (c - '1').to_u64()
+            a.settings.d.panels[i] = !a.settings.d.panels[i]
+            a.settings.d.preset = .None
+        },
+        '5' => { a.settings.d.show_gpu = !a.settings.d.show_gpu },
+        'd' => { a.settings.d.show_disks = !a.settings.d.show_disks },
+        'i' => { a.settings.d.io_mode = !a.settings.d.io_mode },
+        'L' => { a.settings.d.low_color = !a.settings.d.low_color },
+        'p' => {
+            let next = if a.settings.d.preset is .Some(i) { i + 1 } else { 0 }
+            a.settings.apply_preset(next % PRESETS.len())
+        },
+        'P' => {
+            let next = (a.settings.d.preset ?? 0) + PRESETS.len() - 1
+            a.settings.apply_preset(next % PRESETS.len())
+        },
+        'b' | 'n' => {
+            let len = a.settings.d.system.networks.len()
+            if len == 0 { return }
+            let next = (a.settings.d.network + (if c == 'n' { 1 } else { len - 1 })) % len
+            a.settings.d.network = next
+            a.settings.iface = a.settings.d.system.networks[next].name.clone()
+            app_reset_network(mut a.settings.d)
+        },
+        'a' => { a.settings.d.net_auto = !a.settings.d.net_auto },
+        'y' => { a.settings.d.net_sync = !a.settings.d.net_sync },
+        'z' => {
+            let i = a.settings.d.network
+            if i < a.settings.d.system.networks.len() {
+                a.settings.d.zero_rx = a.settings.d.system.networks[i].rx
+                a.settings.d.zero_tx = a.settings.d.system.networks[i].tx
+            }
+        },
+        ' ' | '+' | '-' if a.settings.d.tree && a.settings.d.panels[3] => {
+            if id is .Some(p) {
+                if c == '+' || (c == ' ' && a.collapsed.contains(p.pid)) {
+                    let _ = a.collapsed.remove(p.pid)
+                } else {
+                    let _ = a.collapsed.insert(p.pid)
+                }
+                a.rebuild_at(id)
+            }
+        },
+        ' ' | 'w' => { a.settings.d.paused = !a.settings.d.paused },
+        '+' | '-' => app_change_interval(mut a.settings.d, c == '+'),
+        'f' | '/' => {
+            if !a.settings.d.panels[3] { a.settings.d.preset = .None }
+            a.settings.d.panels[3] = true
+            a.old_query = a.settings.d.query.clone()
+            a.old_selection = id
+            a.old_scroll = a.settings.d.scroll
+            a.settings.d.filter_cursor = a.settings.d.query.len()
+            a.settings.d.editing = true
+        },
+        't' | 'k' | 's' => {
+            if !a.settings.d.panels[3] { return }
+            if id is .Some(p) {
+                let name = a.settings.d.processes[a.settings.d.rows[a.settings.d.selected].index].name.clone()
+                a.modal = if c == 's' {
+                    .Signal { id: p, name, typed: "" }
+                } else {
+                    .Confirm { id: p, name, signal: if c == 'k' { 9 } else { 15 } }
+                }
+            }
+        },
+        '%' => { a.settings.d.mem_bytes = !a.settings.d.mem_bytes },
+        'e' => {
+            a.settings.d.tree = !a.settings.d.tree
+            a.rebuild_at(id)
+        },
+        'r' => {
+            a.settings.d.reverse = !a.settings.d.reverse
+            a.rebuild_at(id)
+        },
+        'c' => {
+            a.settings.d.per_core = !a.settings.d.per_core
+            a.rebuild_at(id)
+        },
+        'K' => {
+            a.settings.hide_kernel = !a.settings.hide_kernel
+            a.rebuild_at(id)
+        },
+        _ => {},
+    }
+}
+
+priv fn App.choice_count(a: App) -> u64 { if a.modal is .Options { OPTIONS.len() } else { 3 } }
+
+/// Every path closes the modal unless it puts one back.
+priv fn App.modal_key(mut a: App, key: Key) needs { Sys } {
+    let count = a.choice_count()
+    let modal = std.mem.replace(mut a.modal, .None)
+    if key == .Esc || key == .Char('q') { return }
+    match move modal {
+        .None | .Help => {},
+        .Confirm { id, name, signal } => {
+            if key == .Char('y') {
+                match app_send(id, signal) {
+                    .None => a.flash("Sent signal $signal to $name (${id.pid})"),
+                    .Some(e) => a.flash("$name (${id.pid}): ${e.message()} (os error ${e.code})"),
+                }
+            }
+        },
+        .Signal { id, name, typed } => {
+            match key {
+                .Char(c) if c >= '0' && c <= '9' && typed.len() < 2 => typed.push_scalar(c),
+                .Backspace => { typed = typed[0..sat_sub(typed.len(), 1)].clone() },
+                .Enter => {
+                    let n = settings_u64(typed) ?? 0
+                    if n >= 1 && n <= 64 {
+                        a.modal = .Confirm { id, name, signal: n.to_i32() }
+                    } else {
+                        a.flash("Expected a signal number from 1 to 64")
+                    }
+                    return
+                },
+                _ => {},
+            }
+            a.modal = .Signal { id, name, typed }
+        },
+        .Menu => {
+            match key {
+                .Up => { a.choice = (a.choice + count - 1) % count },
+                .Down => { a.choice = (a.choice + 1) % count },
+                .Enter => {
+                    match a.choice {
+                        0 => { a.modal = .Options },
+                        1 => { a.modal = .Help },
+                        _ => { a.quit = true },
+                    }
+                    return
+                },
+                .Char('m') | .Char('o') | .F2 => { return },
+                _ => {},
+            }
+            a.modal = .Menu
+        },
+        .Options => {
+            match key {
+                .Up => { a.choice = (a.choice + count - 1) % count },
+                .Down => { a.choice = (a.choice + 1) % count },
+                .Left | .Right | .Enter | .Char(' ') => {
+                    if a.choice == 0 {
+                        app_change_interval(mut a.settings.d, key != .Left)
+                    } else {
+                        a.dashboard_key(.Char(OPTIONS[a.choice].key))
+                    }
+                },
+                .Char('m') | .Char('o') | .F2 => { return },
+                _ => {},
+            }
+            a.modal = .Options
+        },
+    }
+}
+
+priv fn app_reset_network(mut d: Dashboard) {
+    d.history.down.clear()
+    d.history.up.clear()
+    d.zero_rx = 0
+    d.zero_tx = 0
+}
+
+priv fn app_change_interval(mut d: Dashboard, increase: bool) {
+    d.interval = if increase { min(d.interval + 100, MAX_MS) } else { max(sat_sub(d.interval, 100), MIN_MS) }
+}
+
+/// Signals the process instance `id`, or answers why not.
+priv fn app_send(id: ProcId, signal: i32) -> Option<std.os.Errno> needs { Sys } {
+    // Pin the task before checking start time. Never fall back to a potentially recycled PID.
+    try {
+        let fd = Sys.pidfd(434, id.pid.to_i64(), 0)?
+        defer { let _ = Sys.close(fd.to_i32()) }
+        if start_ticks(id.pid) is .Some(start) && start == id.start {
+            let _ = Sys.pidfd_signal(424, fd, signal.to_i64(), 0, 0)?
+            .None
+        } else {
+            .Some(std.os.Errno { code: 3 })
+        }
+    } catch {
+        std.os.Errno { code } => .Some(std.os.Errno { code }),
+    }
+}

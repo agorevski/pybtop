@@ -1,0 +1,104 @@
+namespace pybtop
+
+test "stat handles parentheses, controls and truncated input" {
+    let line = "42 ((sd-pam) x\n\x1b) S 1 0 0 0 -1 2097152 0 0 0 0 7 3 0 0 20 -5 4 0 99 0 1024"
+    let .Some(parsed) = proc_parse_stat(42, line, 4096) else { assert false; return }
+    let (p, ticks) = move parsed
+    assert p.name == "(sd-pam) x??"
+    assert p.ppid == 1 && p.state == 'S' && p.nice == -5 && p.threads == 4
+    assert ticks == 10 && p.start == 99 && p.rss == 4194304
+    assert p.kernel
+    assert proc_parse_stat(1, "1 (init) S 0", 4096).is_none()
+    assert printable("sh\0-c\0\x1b[2J\x07\u{202e}", true) == "sh -c ?[2J??"
+}
+
+test "cpu delta uses total capacity but lifetime uses elapsed ticks" {
+    let p = Process { start: 100 }
+    proc_update_usage(mut p, 200, .Some(100), 800.0, 5.0, 100.0)
+    assert p.cpu == 12.5 && p.cumulative == 0.5 && p.elapsed == 4
+    proc_update_usage(mut p, 50, .Some(200), 800.0, 5.5, 100.0)
+    assert p.cpu == 0.0
+}
+
+test "cpu history keeps the latest five braille cells in display order" {
+    let h = CpuHistory {}
+    for v in 0..13u64 { h.push(v.to_f64()) }
+    for i in 0..10u64 { assert h.newest(i) == Option.Some(12 - i) }
+    assert h.newest(10).is_none()
+}
+
+test "sampler matches live start ticks and resets a reused pid" {
+    provide { std.Unsafe, Sys, std.os.FdAtSys } {
+        let f = FileBuf {}
+        assert f.load("/proc/self/stat", ANY_SIZE)
+        let at: u64 = 0
+        let .Some(field) = next_field(f.bytes(), mut at) else { assert false; return }
+        let .Some(pid) = proc_i32(.Some(field)) else { assert false; return }
+        let .Some(start) = start_ticks(pid) else { assert false; return }
+        let sampler = ProcessSampler {}
+        let history = CpuHistory {}
+        history.push(90.0)
+        let stale = ProcId { pid, start: start + 1 }
+        sampler.previous.insert(stale, ProcPast { ticks: 0, history })
+        sampler.last_sample = .Some(std.perf.now_ns())
+        let all = sampler.sample()
+        let found = false
+        for p in all {
+            if p.pid != pid { continue }
+            found = true
+            assert p.start == start
+            assert p.cpu == 0.0
+            assert p.cpu_history.newest(0) == Option.Some(0) && p.cpu_history.newest(1).is_none()
+            assert !p.user.is_empty() && !p.kernel
+        }
+        assert found
+        assert !sampler.previous.contains(stale)
+    }
+}
+
+priv fn proc_fixture(pid: i32, ppid: i32) -> Process {
+    Process { pid, ppid, rss: 10, threads: 1, cpu: 2.0 }
+}
+
+test "tree aggregates hidden descendants without mutating samples" {
+    let d = Dashboard { tree: true, per_core: true, selected: 3 }
+    d.processes = [proc_fixture(3, 2), proc_fixture(1, 0), proc_fixture(4, 3), proc_fixture(2, 1)]
+    d.system.cores = [0.0, 0.0, 0.0, 0.0]
+    let collapsed: Set<i32> = Set.new()
+    let _ = collapsed.insert(2)
+    let _ = collapsed.insert(3)
+    rebuild(mut d, collapsed, false)
+    assert d.rows.len() == 2 && d.selected == 1
+    let r = d.rows[1]
+    assert r.has_children && r.collapsed
+    assert r.index == 3 && r.depth == 1 && r.rss == 30 && r.threads == 3 && r.cpu == 24.0
+    assert d.processes[3].cpu == 2.0
+    d.query = "3"
+    rebuild(mut d, Set.new(), false)
+    assert d.rows.len() == 1 && d.rows[0].depth == 0 && d.selected == 0
+}
+
+test "lazy promotes bursts unless reversed, and the filter hides kernel threads" {
+    let d = Dashboard {}
+    for i in 1..=8i32 {
+        let p = proc_fixture(i, 0)
+        p.cumulative = 1.0 / i.to_f64()
+        p.user = "AnnSmith"
+        p.kernel = i != 8
+        d.processes.push(move p)
+    }
+    d.processes[7].cpu = 15.0
+    d.processes[6].cpu = 20.0
+    rebuild(mut d, Set.new(), false)
+    assert d.rows[0].index == 7
+    d.sort = .Cpu
+    rebuild(mut d, Set.new(), false)
+    assert d.rows[0].index == 6
+    d.sort = .Lazy
+    d.reverse = true
+    rebuild(mut d, Set.new(), false)
+    assert d.rows[0].index == 7 && d.rows[7].index == 0
+    d.query = "nNsM"
+    rebuild(mut d, Set.new(), true)
+    assert d.rows.len() == 1 && d.rows[0].index == 7
+}

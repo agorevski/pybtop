@@ -1,0 +1,154 @@
+/// Colours, braille history graphs and block meters.
+namespace pybtop
+
+@derive(Copy, Eq)
+pub enum Gradient { Cpu, Temp, Used, Available, Cached, Free, Download, Upload, Process }
+
+@derive(Copy)
+pub struct Palette {
+    low: bool
+    cpu: terminal.Color
+    mem: terminal.Color
+    net: terminal.Color
+    proc: terminal.Color
+    main: terminal.Color
+    title: terminal.Color
+    hot: terminal.Color
+    dim: terminal.Color
+    graph_text: terminal.Color
+    divider: terminal.Color
+    selected_bg: terminal.Color
+    selected_fg: terminal.Color
+    misc: terminal.Color
+    back: terminal.Color
+}
+
+pub fn Palette.new(low: bool) -> Palette {
+    if low {
+        return Palette {
+            low, cpu: terminal.ansi(2), mem: terminal.ansi(3), net: terminal.ansi(5), proc: terminal.ansi(1),
+            main: terminal.ansi(7), title: terminal.ansi(15), hot: terminal.ansi(9), dim: terminal.ansi(8),
+            graph_text: terminal.ansi(8), divider: terminal.ansi(8), selected_bg: terminal.ansi(1),
+            selected_fg: terminal.ansi(15), misc: terminal.ansi(10), back: terminal.ansi(0),
+        }
+    }
+    Palette {
+        low, cpu: terminal.hex_color(0x556d59), mem: terminal.hex_color(0x6c6c4b), net: terminal.hex_color(0x5c588d),
+        proc: terminal.hex_color(0x805252), main: terminal.hex_color(0xcccccc), title: terminal.hex_color(0xeeeeee),
+        hot: terminal.hex_color(0xb54040), dim: terminal.hex_color(0x404040), graph_text: terminal.hex_color(0x606060),
+        divider: terminal.hex_color(0x303030), selected_bg: terminal.hex_color(0x6a2f2f),
+        selected_fg: terminal.hex_color(0xeeeeee), misc: terminal.hex_color(0x0de756), back: terminal.ansi(0),
+    }
+}
+
+/// Basic colours: thirds for CPU, temperature and processes, halves for the rest.
+priv fn low_color(gradient: Gradient, pct: f64) -> u8 {
+    let third: u64 = if pct <= 33.0 { 0 } else if pct <= 66.0 { 1 } else { 2 }
+    let bright: u8 = if pct <= 50.0 { 0 } else { 8 }
+    let cpu: [u8; 3] = [10, 11, 9]
+    let temp: [u8; 3] = [12, 14, 13]
+    let process: [u8; 3] = [2, 3, 1]
+    match gradient {
+        .Cpu => cpu[third],
+        .Temp => temp[third],
+        .Process => process[third],
+        .Used => 1 + bright,
+        .Available => 3 + bright,
+        .Cached => 6 + bright,
+        .Free => 2 + bright,
+        .Download => 4 + bright,
+        .Upload => 5 + bright,
+    }
+}
+
+priv fn blend(a: u32, b: u32, t: f64, shift: u32) -> u8 {
+    let x = ((a >> shift) & 255).to_f64()
+    let y = ((b >> shift) & 255).to_f64()
+    std.f64.round(x + (y - x) * t).to_u8()
+}
+
+pub fn Palette.color(p: Palette, gradient: Gradient, percent: f64) -> terminal.Color {
+    let pct = std.f64.clamp(percent, 0.0, 100.0)
+    if p.low { return terminal.ansi(low_color(gradient, pct)) }
+    // Same three stops as the Python Default theme.
+    let stops: [u32; 3] = match gradient {
+        .Cpu => [0x77ca9b, 0xcbc06c, 0xdc4c4c],
+        .Temp => [0x4897d4, 0x5474e8, 0xff40b6],
+        .Used => [0x592b26, 0xd9626d, 0xff4769],
+        .Available => [0x4e3f0e, 0xffd77a, 0xffb814],
+        .Cached => [0x163350, 0x74e6fc, 0x26c5ff],
+        .Free => [0x384f21, 0xb5e685, 0xdcff85],
+        .Download => [0x291f75, 0x4f43a3, 0xb0a9de],
+        .Upload => [0x620665, 0x7d4180, 0xdcafde],
+        .Process => [0x80d0a3, 0xdcd179, 0xd45454],
+    }
+    let upper = pct > 50.0
+    let a = if upper { stops[1] } else { stops[0] }
+    let b = if upper { stops[2] } else { stops[1] }
+    let t = if upper { (pct - 50.0) / 50.0 } else { pct / 50.0 }
+    terminal.rgb(blend(a, b, t, 16), blend(a, b, t, 8), blend(a, b, t, 0))
+}
+
+// Cumulative braille dots in each half-cell, starting at the graph baseline.
+priv const UP_LEFT: [u8; 5] = [0, 0x40, 0x44, 0x46, 0x47]
+priv const UP_RIGHT: [u8; 5] = [0, 0x80, 0xa0, 0xb0, 0xb8]
+priv const DOWN_LEFT: [u8; 5] = [0, 0x01, 0x03, 0x07, 0x47]
+priv const DOWN_RIGHT: [u8; 5] = [0, 0x08, 0x18, 0x38, 0xb8]
+
+priv fn level(value: f64, low: f64, high: f64, bias: f64, minimum: u64) -> u64 {
+    if value >= high {
+        4
+    } else if value <= low {
+        minimum
+    } else {
+        std.num.clamp<u64>(std.f64.round((value - low) * 4.0 / (high - low) + bias).to_u64(), minimum, 4)
+    }
+}
+
+/// Draws `series` right-aligned with its newest sample at the right edge, two samples a cell.
+pub fn Ui.graph(mut ui: Ui, a: Rect, series: Series, max: u64, gradient: Gradient, invert: bool) {
+    ui.graph_samples(a, max, gradient, invert) { i => series.newest(i) }
+}
+
+/// `sample(i)` answers sample `i` counted back from the newest.
+pub fn Ui.graph_samples(
+    mut ui: Ui, a: Rect, top: u64, gradient: Gradient, invert: bool, sample: u64 -> Option<u64>,
+) {
+    let x1 = min(a.right(), ui.g.cols)
+    let y1 = min(a.bottom(), ui.g.rows)
+    if a.is_empty() || a.x >= x1 || a.y >= y1 { return }
+    let p = ui.p
+    let bias = if a.h == 1 { 0.3 } else { 0.1 }
+    let height = a.h.to_f64()
+    let at = 2 * (a.right() - x1)
+    let x = x1
+    while x > a.x {
+        x -= 1
+        let .Some(newer) = sample(at) else { return }
+        let older = sample(at + 1) ?? 0
+        at += 2
+        let l = percent(min(older, top), top)
+        let r = percent(min(newer, top), top)
+        let color = p.color(gradient, std.f64.max(l, r))
+        for y in a.y..y1 {
+            let line = if invert { y - a.y } else { a.bottom() - 1 - y }
+            let low = std.f64.round(100.0 * line.to_f64() / height)
+            let high = std.f64.round(100.0 * (line + 1).to_f64() / height)
+            let minimum: u64 = if line == 0 { 1 } else { 0 }
+            let li = level(l, low, high, bias, minimum)
+            let ri = level(r, low, high, bias, minimum)
+            let dots = if invert { DOWN_LEFT[li] | DOWN_RIGHT[ri] } else { UP_LEFT[li] | UP_RIGHT[ri] }
+            if dots != 0 { ui.glyph(x, y, 0x2800 + dots.to_u32(), color) }
+        }
+    }
+}
+
+pub fn Ui.meter(mut ui: Ui, a: Rect, value: f64, gradient: Gradient) {
+    if a.is_empty() { return }
+    let p = ui.p
+    let v = std.f64.clamp(value, 0.0, 100.0)
+    for x in a.x..min(a.right(), ui.g.cols) {
+        let threshold = std.f64.round(100.0 * (x - a.x + 1).to_f64() / a.w.to_f64())
+        ui.glyph(x, a.y, '■', if v >= threshold { p.color(gradient, threshold) } else { p.dim })
+    }
+}

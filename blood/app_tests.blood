@@ -1,0 +1,184 @@
+namespace pybtop
+
+priv fn app_sample() -> App {
+    let a = App.new(Settings.new())
+    a.settings.d.sort = .Pid
+    a.on_processes([
+        Process { pid: 3, start: 10, name: "café" },
+        Process { pid: 5, start: 20, name: "worker" },
+    ])
+    a
+}
+
+priv fn app_press(mut a: App, keys: Vec<Key>) needs { Sys } {
+    for key in keys { let _ = a.input(.Press(key)) }
+}
+
+priv fn app_pid(a: App) -> i32 {
+    if a.selected_id() is .Some(id) { id.pid } else { 0 }
+}
+
+test "live filter accepts unicode and restores selection" {
+    provide { std.Unsafe, Sys } {
+        let a = app_sample()
+        app_press(mut a, [.End, .Char('/'), .Char('é'), .Left, .Char('f')])
+        assert app_pid(a) == 3
+        assert a.settings.d.query == "fé"
+        app_press(mut a, [.Delete, .Backspace])
+        assert a.settings.d.query == ""
+        assert a.input(.Paste("q\nk"))
+        assert a.settings.d.query == "qk"
+        assert app_pid(a) == 0
+        app_press(mut a, [.Esc])
+        assert app_pid(a) == 5
+        assert !a.quit && a.modal is .None
+    }
+}
+
+test "confirmation tracks the process instance and cancel is harmless" {
+    provide { std.Unsafe, Sys } {
+        let a = app_sample()
+        app_press(mut a, [.Char('s'), .Char('1')])
+        a.on_processes([Process { pid: 3, start: 11 }])
+        app_press(mut a, [.Char('5'), .Enter])
+        assert a.modal is .Confirm { id: ProcId { pid: 3, start: 10 }, signal: 15, .. }
+        app_press(mut a, [.Esc])
+        assert a.modal is .None
+        assert a.settings.d.status == ""
+    }
+}
+
+test "sorting and refresh keep the selected identity" {
+    provide { std.Unsafe, Sys } {
+        let a = app_sample()
+        app_press(mut a, [.End, .Char('r'), .Enter])
+        assert a.settings.d.selected == 0
+        assert a.settings.d.detail is .Some(ProcId { pid: 5, start: 20 })
+        a.on_processes([Process { pid: 8 }, Process { pid: 5, start: 20 }])
+        assert a.settings.d.selected == 1
+        app_press(mut a, [.Enter])
+        assert a.settings.d.detail is .None
+    }
+}
+
+priv fn app_nets(names: Vec<str>) -> System {
+    let s = System {}
+    for name in names { s.networks.push(Network { name: name.clone(), down_bps: 80, rx: 123 }) }
+    s
+}
+
+test "network history resets on interface changes, not reordering" {
+    provide { std.Unsafe, Sys } {
+        let a = app_sample()
+        a.on_system(app_nets(["lo", "eth0"]))
+        app_press(mut a, [.Char('z')])
+        a.on_system(app_nets(["eth0", "lo"]))
+        assert a.settings.d.network == 0
+        assert a.settings.d.history.down.len() == 2
+        assert a.settings.d.zero_rx == 123
+        app_press(mut a, [.Char('n')])
+        assert a.settings.d.zero_rx == 0
+        assert a.settings.d.history.down.len() == 0
+    }
+}
+
+test "only y signals, and only the same process instance" {
+    provide { std.Unsafe, Sys, std.sys.SystemProcess } {
+        let child = std.sys.spawn_stdin(std.sys.command("cat"))?
+        let pid = child.pid().to_i32()
+        let start = start_ticks(pid) ?? 0
+        assert start > 0
+        let a = App.new(Settings.new())
+        a.on_processes([Process { pid, start: start + 1, name: "cat" }])
+        app_press(mut a, [.Char('t'), .Char('y')])
+        assert a.settings.d.status == "cat ($pid): No such process (os error 3)"
+        assert a.expires.is_some()
+        a.on_processes([Process { pid, start, name: "cat" }])
+        a.settings.d.status = ""
+        app_press(mut a, [.Char('k'), .Enter])
+        app_press(mut a, [.Char('k'), .Other])
+        app_press(mut a, [.Char('k'), .Char('Y')])
+        assert a.settings.d.status == "" && a.modal is .None
+        app_press(mut a, [.Char('s'), .Char('0'), .Enter])
+        assert a.settings.d.status == "Expected a signal number from 1 to 64"
+        app_press(mut a, [.Char('t'), .Char('y')])
+        assert a.settings.d.status == "Sent signal 15 to cat ($pid)"
+        assert child.close_exit()? is .Signal(15)
+    }
+}
+
+test "clicks reach targets, menus and the space outside a modal" {
+    provide { std.Unsafe, Sys } {
+        let a = app_sample()
+        a.settings.d.targets = [
+            Hit { area: rect(0, 0, 4, 1), action: .SortBy(.Pid) },
+            Hit { area: rect(0, 1, 4, 1), action: .Row(1) },
+            Hit { area: rect(0, 2, 4, 1), action: .Key('m') },
+        ]
+        assert !a.input(.Click { x: 9, y: 9 })
+        assert a.input(.Click { x: 1, y: 1 }) && app_pid(a) == 5
+        assert a.input(.Click { x: 1, y: 0 }) && a.settings.d.reverse && app_pid(a) == 5
+        assert a.input(.Click { x: 1, y: 2 }) && a.modal is .Menu
+        a.modal_area = rect(10, 10, 36, 5)
+        assert !a.input(.Click { x: 12, y: 10 }) && !a.input(.Click { x: 12, y: 14 })
+        assert a.input(.Click { x: 12, y: 11 }) && a.modal is .Options
+        app_press(mut a, [.Right, .Up, .Enter])
+        assert a.settings.d.interval == 2100
+        assert a.choice == 9 && a.settings.d.low_color
+        assert a.input(.Click { x: 0, y: 0 }) && a.modal is .None
+        assert !a.input(.Press(.ClearLine)) && !a.input(.Paste("x"))
+        assert a.input(.Interrupt) && a.quit
+    }
+}
+
+test "folding, interval and history limits" {
+    provide { std.Unsafe, Sys } {
+        let a = app_sample()
+        a.on_processes([Process { pid: 3, start: 10 }, Process { pid: 5, start: 20, ppid: 3 }])
+        app_press(mut a, [.Char('e'), .Char(' ')])
+        assert a.settings.d.rows[0].collapsed
+        a.on_processes([Process { pid: 3, start: 11 }, Process { pid: 5, start: 20, ppid: 3 }])
+        assert !a.settings.d.rows[0].collapsed
+        app_press(mut a, [.Char('e'), .Char(' '), .Char('-')])
+        assert a.settings.d.paused && a.settings.d.interval == 1900
+        for _ in 0..400u64 { a.on_system(System { cores: [12.5], disks: [Disk { mount: "/", busy: .Some(7) }] }) }
+        assert a.settings.d.history.cpu.len() == 360 && a.settings.d.history.cores[0].len() == 40
+        assert (a.settings.d.history.cores[0].newest(0) ?? 0) == 13
+        assert (a.settings.d.history.disk_busy.get("/")?).len() == 360
+        a.on_system(System { disks: [Disk { mount: "/" }] })
+        assert a.settings.d.history.disk_busy.len() == 0 && a.settings.d.history.cores.len() == 0
+    }
+}
+
+priv fn app_row(ui: Ui, y: u64) -> str {
+    let out = ""
+    for x in 0..ui.g.cols { out.push(terminal.cell_text(ui.g, x, y)) }
+    out
+}
+
+test "the overlay is centred, cleared, and highlights only the chosen text" {
+    let a = App.new(Settings.new())
+    a.modal = .Menu
+    a.choice = 1
+    let ui = Ui.new(40, 7)
+    ui.fill(ui.area(), ui.p.hot, ui.p.hot, true)
+    ui.overlay(mut a)
+    assert a.modal_area == rect(2, 1, 36, 5)
+    assert app_row(ui, 1) == "  ╭┐menu┌────────────────────────────╮  "
+    assert app_row(ui, 3) == "  │  Help                            │  "
+    assert app_row(ui, 5) == "  ╰ ↑ ↓  Enter open  Esc back ───────╯  "
+    let p = Palette.new(false)
+    assert terminal.cell_style(ui.g, 8, 3) == terminal.style_full(p.selected_fg, p.selected_bg, terminal.ATTR_BOLD)
+    assert terminal.cell_style(ui.g, 9, 3) == terminal.style_full(p.main, p.back, terminal.ATTR_NONE)
+    assert terminal.cell_style(ui.g, 2, 1) == terminal.style_full(p.cpu, p.back, terminal.ATTR_NONE)
+}
+
+test "a narrow overlay wraps at spaces" {
+    let a = App.new(Settings.new())
+    a.modal = .Confirm { id: ProcId { pid: 7, start: 1 }, name: "x", signal: 9 }
+    let ui = Ui.new(16, 9)
+    ui.overlay(mut a)
+    assert a.modal_area == rect(0, 2, 16, 4)
+    assert app_row(ui, 3) == "│  Send signal │"
+    assert app_row(ui, 4) == "│9 to PID 7?   │"
+}

@@ -1,0 +1,95 @@
+/// NVIDIA GPU samples through NVML, loaded at run time so the binary needs no driver.
+namespace pybtop
+
+/// Entry points are addresses in the loaded library, 0 where it lacks one. They stay valid until
+/// `release` closes it.
+pub struct GpuSampler {
+    tried: bool = false
+    /// 0 when NVML is absent or refused to start.
+    lib: u64 = 0
+    shutdown: u64 = 0
+    count: u64 = 0
+    handle: u64 = 0
+    name: u64 = 0
+    utilization: u64 = 0
+    memory: u64 = 0
+    temperature: u64 = 0
+    power: u64 = 0
+}
+
+priv fn GpuSampler.start(mut s: GpuSampler) needs { Sys, Nvml } {
+    s.tried = true
+    let now: i32 = 2
+    let lib = Sys.dlopen(c"libnvidia-ml.so.1", now)
+    if lib == 0 { lib = Sys.dlopen(c"libnvidia-ml.so", now) }
+    if lib == 0 { return }
+    let init = Sys.dlsym(lib, c"nvmlInit_v2")
+    s.shutdown = Sys.dlsym(lib, c"nvmlShutdown")
+    s.count = Sys.dlsym(lib, c"nvmlDeviceGetCount_v2")
+    s.handle = Sys.dlsym(lib, c"nvmlDeviceGetHandleByIndex_v2")
+    if init == 0 || s.shutdown == 0 || s.count == 0 || s.handle == 0 || Nvml.lifecycle(init) != 0 {
+        let _ = Sys.dlclose(lib)
+        return
+    }
+    s.name = Sys.dlsym(lib, c"nvmlDeviceGetName")
+    s.utilization = Sys.dlsym(lib, c"nvmlDeviceGetUtilizationRates")
+    s.memory = Sys.dlsym(lib, c"nvmlDeviceGetMemoryInfo")
+    s.temperature = Sys.dlsym(lib, c"nvmlDeviceGetTemperature")
+    s.power = Sys.dlsym(lib, c"nvmlDeviceGetPowerUsage")
+    s.lib = lib
+}
+
+/// Shuts NVML down and unloads it. The next `sample` loads it again.
+pub fn GpuSampler.release(mut s: GpuSampler) needs { Sys, Nvml } {
+    if s.lib != 0 {
+        let _ = Nvml.lifecycle(s.shutdown)
+        let _ = Sys.dlclose(s.lib)
+    }
+    s = GpuSampler {}
+}
+
+pub fn GpuSampler.sample(mut s: GpuSampler) -> Vec<Gpu> needs { Sys, Nvml } {
+    if !s.tried { s.start() }
+    let gpus: Vec<Gpu> = []
+    if s.lib == 0 { return gpus }
+    let n: u32 = 0
+    if Nvml.count(s.count, mut n) != 0 { return gpus }
+    for i in 0..n {
+        if gpu_device(s, i) is .Some(g) { gpus.push(g) }
+    }
+    gpus
+}
+
+priv fn gpu_device(s: GpuSampler, index: u32) -> Option<Gpu> needs { Nvml } {
+    let device: u64 = 0
+    if Nvml.handle(s.handle, index, mut device) != 0 || device == 0 { return .None }
+    let gpu = Gpu { name: gpu_name(s, device) ?? "GPU $index" }
+    let words: [u64; 3] = [0; 3]
+    if s.utilization != 0 && Nvml.words(s.utilization, device, mut words) == 0 {
+        gpu.utilization = .Some(word_u32(words, 0))
+    }
+    words = [0; 3]
+    // struct nvmlMemory_t { total, free, used }
+    if s.memory != 0 && Nvml.words(s.memory, device, mut words) == 0 {
+        gpu.mem_total = words[0]
+        gpu.mem_used = words[2]
+    }
+    let value: u32 = 0
+    if s.temperature != 0 && Nvml.temperature(s.temperature, device, 0, mut value) == 0 { gpu.temp_c = .Some(value) }
+    if s.power != 0 && Nvml.metric(s.power, device, mut value) == 0 { gpu.power_w = .Some(value.to_f64() / 1000.0) }
+    .Some(gpu)
+}
+
+priv fn gpu_name(s: GpuSampler, device: u64) -> Option<str> needs { Nvml } {
+    if s.name == 0 { return .None }
+    let buf: [u8; 96] = [0; 96]
+    if Nvml.name(s.name, device, mut buf, 96) != 0 { return .None }
+    let .Some(end) = std.bytes.find_byte_opt(buf, 0) else { return .None }
+    let shown = std.bytes.Bytes.with_capacity(end)
+    for c in std.text.from_utf8_lossy(buf[0..end]).chars() {
+        let u: u32 = c
+        if u >= 32 && (u < 0x7f || u >= 0xa0) { let _ = shown.push_scalar(u) }
+    }
+    let name = std.bytes.Bytes.into_str_lossy(move shown).trim()
+    if name.is_empty() { .None } else { .Some(name) }
+}

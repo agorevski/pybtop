@@ -1,0 +1,469 @@
+/// The process panel: toolbar, table, scrollbar, footer and the detail pane.
+namespace pybtop
+
+priv const DETAIL_ROWS: u64 = 8
+
+/// The longest start of `s` at most `room` cells wide.
+priv fn proc_prefix(s: str, room: u64) -> view str {
+    let left = room
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let n = std.text.char_width(d.c)
+        if n > left { break }
+        left -= n
+        at += d.len
+    }
+    s[0..at]
+}
+
+priv fn proc_centered(a: Rect, s: str) -> Rect { cols(a, sat_sub(a.w, width(s)) / 2, a.w) }
+
+/// Four significant-looking cells: `1.2`, `12.3`, `123`, `1234`, `12k`.
+priv fn proc_cpu_text(cpu: f64) -> str {
+    if cpu >= 10000.0 { return "${cpu.to_u64() / 1000}k" }
+    let text = fixed(cpu, 6)
+    let keep: u64 = if cpu < 10.0 || (cpu >= 100.0 && cpu < 1000.0) { 3 } else { 4 }
+    text[0..min(keep, text.len())].clone()
+}
+
+@derive(Copy)
+priv struct ProcColumn {
+    cell: Rect = Rect {}
+    key: Sort = .Pid
+}
+
+priv fn proc_columns(header: Rect, tree: bool) -> [ProcColumn; 7] {
+    let w = header.w + 2
+    let user: u64 = if w < 75 { 5 } else { 10 }
+    let threads: u64 = if w < 75 { 0 } else { 4 }
+    let free = sat_sub(w, user + 32 + (if threads == 0 { 0 } else { threads + 1 }))
+    let program = if w > 70 { 16 } else if w > 55 { 8 } else { free }
+    let sizes: [u64; 7] = [8, program, sat_sub(free, program), threads, user, 5, 10]
+    let out: [ProcColumn; 7] = [ProcColumn {}; 7]
+    let x: u64 = 0
+    for i in 0..7u64 {
+        out[i] = ProcColumn { cell: cols(header, x, sizes[i]), key: SORTS[i] }
+        if sizes[i] > 0 { x += sizes[i] + 1 }
+    }
+    out
+}
+
+/// A column's heading without the colon that `Pid:` and its like end in.
+priv fn proc_heading(c: ProcColumn, d: Dashboard) -> (str, bool) {
+    match c.key {
+        .Pid => ("Pid", true),
+        .Program => (if d.tree { "Tree" } else if c.cell.w < 8 { "Prog" } else { "Program" }, true),
+        .Command => ("Command", true),
+        .Threads => ("Thr", true),
+        .User => ("User", true),
+        .Memory => (if d.mem_bytes { "MemB" } else { "Mem%" }, false),
+        .Cpu | .Lazy => ("Cpu%", false),
+    }
+}
+
+pub fn Ui.processes(mut ui: Ui, a: Rect, mut d: Dashboard) {
+    let p = ui.p
+    let count = d.rows.len()
+    d.selected = min(d.selected, sat_sub(count, 1))
+    let list = ui.panel(a, if d.detail.is_some() { "" } else { "proc" }, '4', p.proc)
+    if d.detail is .Some(id) {
+        ui.proc_detail(a, d, id)
+        let _ = take_top(mut list, DETAIL_ROWS)
+    }
+    ui.proc_toolbar(row(a, sat_sub(list.y - a.y, 1)), d)
+    ui.proc_footer(row(a, sat_sub(a.h, 1)), d)
+    let header = take_top(mut list, 1)
+    let columns = proc_columns(header, d.tree)
+    for c in columns { if !c.cell.is_empty() { ui.proc_title(c, d) } }
+
+    d.page = list.h
+    d.scroll = min(max(min(d.scroll, sat_sub(count, d.page)), sat_sub(d.selected + 1, d.page)), d.selected)
+    if count == 0 {
+        let message = if d.query.is_empty() {
+            "No processes"
+        } else if d.editing {
+            "No matches · Ctrl+U to clear"
+        } else {
+            "No matches · Delete to clear"
+        }
+        ui.text(proc_centered(list, message), message, ink(p.title))
+        return
+    }
+    if count > d.page {
+        ui.proc_scrollbar(right(header, 1), d)
+        list.w = sat_sub(list.w, 1)
+    }
+    for i in d.scroll..min(d.scroll + d.page, count) {
+        if d.rows[i].index >= d.processes.len() { continue }
+        let line = row(list, i - d.scroll)
+        ui.hit(line, .Row(i))
+        let selected = i == d.selected
+        if selected { ui.fill(line, p.selected_fg, p.selected_bg, true) }
+        let look = ink(if selected { p.selected_fg } else { p.main })
+        for c in columns {
+            if !c.cell.is_empty() { ui.proc_cell(rect(c.cell.x, line.y, c.cell.w, c.cell.h), c.key, i, d, look) }
+        }
+    }
+}
+
+/// A column heading, with an arrow and a sort target outside tree mode.
+priv fn Ui.proc_title(mut ui: Ui, c: ProcColumn, d: Dashboard) {
+    let p = ui.p
+    let (name, colon) = proc_heading(c, d)
+    let active = !d.tree && (c.key == d.sort || (c.key is .Cpu && d.sort is .Lazy))
+    let numeric = c.key is .Threads | .Memory | .Cpu
+    let title = if active {
+        let arrow = if numeric != d.reverse { "↓" } else { "↑" }
+        if colon { "$name$arrow" } else { "$arrow$name" }
+    } else if colon {
+        "$name:"
+    } else {
+        name.clone()
+    }
+    let target = if numeric || c.key is .Pid { right(c.cell, width(title)) } else { cols(c.cell, 0, width(title)) }
+    if d.tree {
+        ui.text(target, title, bold(p.title))
+    } else {
+        ui.button(target, title, .SortBy(c.key), if active { p.hot } else { p.title })
+    }
+}
+
+/// `s` at the right end of `a`, or cut at its right edge where it does not fit.
+priv fn Ui.proc_right(mut ui: Ui, a: Rect, s: str, look: Ink) { ui.text(right(a, width(s)), s, look) }
+
+priv fn Ui.proc_cell(mut ui: Ui, cell: Rect, key: Sort, i: u64, d: Dashboard, look: Ink) {
+    let entry = d.rows[i]
+    let task = d.processes[entry.index]
+    match key {
+        .Pid => ui.text(cell, pad_left("${task.pid}", 8), look),
+        .Program => {
+            let used: u64 = if d.tree { ui.proc_branch(cell, i, d, look) } else { 0 }
+            ui.text(cols(cell, used, cell.w), task.name, look)
+        }
+        .Command => {
+            if task.command.is_empty() { ui.text(cell, "[${task.name}]", look) } else { ui.text(cell, task.command, look) }
+        }
+        .Threads => {
+            let n = entry.threads
+            ui.proc_right(cell, if n > 9999 { "${n / 1000}K" } else { "$n" }, look)
+        }
+        .User => {
+            if width(task.user) > cell.w {
+                ui.text(cell, "${proc_prefix(task.user, cell.w - 1)}+", look)
+            } else {
+                ui.text(cell, task.user, look)
+            }
+        }
+        .Memory => {
+            let text = if d.mem_bytes { short_bytes(entry.rss) } else { fixed(percent(entry.rss, d.system.mem_total), 1) }
+            ui.proc_right(cell, text, look)
+        }
+        .Cpu | .Lazy => {
+            let graph = cols(cell, 0, 5)
+            ui.text(graph, "⣀⣀⣀⣀⣀", ink(ui.p.dim))
+            ui.proc_graph(graph, task.cpu_history, d.cpu_scale())
+            ui.text(right(cell, 4), pad_left(proc_cpu_text(entry.cpu), 4), look)
+        }
+    }
+}
+
+/// Tree guides and the branch marker of row `i`; answers the cells they take.
+priv fn Ui.proc_branch(mut ui: Ui, cell: Rect, i: u64, d: Dashboard, look: Ink) -> u64 {
+    let entry = d.rows[i]
+    let depth = min(entry.depth, sat_sub(cell.w, 5) / 3)
+    // Reversed trees list children above their parent, so the last sibling is the first shown.
+    let last = if d.reverse {
+        i == 0 || d.rows[i - 1].depth < entry.depth
+    } else {
+        i + 1 >= d.rows.len() || d.rows[i + 1].depth < entry.depth
+    }
+    for n in 0..depth { ui.text(cols(cell, n * 3, 3), " │ ", look) }
+    let marker = if entry.collapsed {
+        "[+]─"
+    } else if entry.has_children {
+        "[-]─"
+    } else if last && entry.depth > 0 {
+        " └─ "
+    } else {
+        " ├─ "
+    }
+    ui.text(cols(cell, depth * 3, cell.w), marker, look)
+    depth * 3 + 4
+}
+
+priv fn Ui.proc_graph(mut ui: Ui, a: Rect, history: CpuHistory, scale: u64) {
+    ui.graph_samples(a, 100, .Cpu, false) { i => if history.newest(i) is .Some(n) { .Some(n * scale) } else { .None } }
+}
+
+priv fn Ui.proc_scrollbar(mut ui: Ui, top: Rect, d: Dashboard) {
+    let look = ink(ui.p.main)
+    let column = rect(top.x, top.y, 1, 1 + d.page)
+    // The caller only draws a scrollbar when there is somewhere to scroll.
+    let end = max(sat_sub(d.rows.len(), d.page), 1)
+    let track = sat_sub(d.page, 2)
+    let pos = min((d.scroll * d.page + end / 2) / end, track)
+    ui.button(top, "↑", .Scroll(sat_sub(d.scroll, d.page)), look.fg)
+    for n in 0..sat_sub(d.page, 1) {
+        let cell = row(column, n + 1)
+        ui.hit(cell, .Scroll((n * end + track / 2) / max(track, 1)))
+        if n == pos { ui.text(cell, "█", look) }
+    }
+    ui.button(row(column, d.page), "↓", .Scroll(min(d.scroll + d.page, end)), look.fg)
+}
+
+/// The filter being edited, scrolled so the cursor stays in view.
+priv fn Ui.proc_filter_field(mut ui: Ui, a: Rect, d: Dashboard) {
+    let p = ui.p
+    ui.button(cols(a, 10, 8), "Filter: ", .Key('/'), p.hot)
+    let field = cols(a, 18, sat_sub(a.w, 20))
+    let room = sat_sub(field.w, 2)
+    let start = d.filter_cursor
+    while start > 0 {
+        let from = d.query.floor_char_boundary(start - 1)
+        let n = std.text.char_width(std.text.decode_char(d.query, from).c)
+        if n > room { break }
+        room -= n
+        start = from
+    }
+    let text = proc_prefix(d.query[start..d.query.len()], field.w)
+    let cursor = width(d.query[start..d.filter_cursor])
+    ui.text(field, text, ink(p.title))
+    terminal.set_cursor(mut ui.g, field.x + cursor, field.y, true)
+    ui.text(cols(a, 18 + max(width(text), cursor + 1), 1), "┌", ink(p.proc))
+    if d.filter_cursor == d.query.len() { ui.text(cols(field, cursor, 1), "▏", ink(p.hot)) }
+}
+
+priv fn Ui.proc_toolbar(mut ui: Ui, a: Rect, d: Dashboard) {
+    let p = ui.p
+    ui.text(cols(a, 9, 1), "┐", ink(p.proc))
+    if d.editing {
+        ui.proc_filter_field(a, d)
+        return
+    }
+    let sort = d.sort.label()
+    let sort_w = width(sort)
+    let x = sat_sub(a.w, sort_w + 8)
+    let left = x
+    let limits: [u64; 3] = [35, 45, 55]
+    let offsets: [u64; 3] = [6, 15, 25]
+    let labels: [str; 3] = ["tree", "reverse", "per-core"]
+    let keys: [u32; 3] = ['e', 'r', 'c']
+    for i in 0..3u64 {
+        if a.w > limits[i] + sort_w {
+            left = sat_sub(x, offsets[i])
+            ui.badge(cols(a, left, offsets[i]), labels[i], keys[i], p.proc, false)
+        }
+    }
+    if d.query.is_empty() {
+        ui.button(cols(a, 10, 6), "filter", .Key('/'), p.title)
+        ui.text(cols(a, 10, 1), "f", bold(p.hot))
+        ui.text(cols(a, 16, 1), "┌", ink(p.proc))
+    } else {
+        let room = sat_sub(left, 17)
+        let label = if width(d.query) > room {
+            "f ${proc_prefix(d.query, sat_sub(room, 1))}…"
+        } else {
+            "f ${d.query}"
+        }
+        let end = 10 + width(label)
+        ui.button(cols(a, 10, sat_sub(left, 10)), label, .Key('/'), p.title)
+        ui.text(cols(a, 10, 1), "f", bold(p.hot))
+        ui.text(cols(a, end, 1), " ", ink(p.hot))
+        ui.button(cols(a, end + 1, 3), "del", .ClearFilter, p.hot)
+        ui.text(cols(a, end + 4, 1), "┌", ink(p.proc))
+    }
+    ui.text(cols(a, x, 1), "┐", ink(p.proc))
+    ui.button(cols(a, x + 1, 2), "< ", .Left, p.hot)
+    ui.text(cols(a, x + 3, sort_w), sort, bold(p.title))
+    ui.button(right(a, 5), " >", .Right, p.hot)
+    ui.text(right(a, 3), "┌", ink(p.proc))
+}
+
+priv fn Ui.proc_footer(mut ui: Ui, a: Rect, d: Dashboard) {
+    let p = ui.p
+    ui.text(cols(a, 1, 1), "┘", ink(p.proc))
+    if d.editing {
+        let hint = "Enter apply · Esc cancel · Ctrl+U clear"
+        ui.text(cols(a, 2, width(hint)), hint, bold(p.hot))
+        ui.text(cols(a, 2 + width(hint), 1), "└", ink(p.proc))
+        return
+    }
+    ui.text(cols(a, 2, 1), "↑", bold(p.hot))
+    ui.text(cols(a, 3, 8), " select ", ink(p.title))
+    ui.text(cols(a, 11, 1), "↓", bold(p.hot))
+    ui.text(cols(a, 12, 2), "└┘", ink(p.proc))
+    ui.text(cols(a, 14, 5), "info ", ink(p.title))
+    ui.text(cols(a, 19, 1), "↵", bold(p.hot))
+    ui.text(cols(a, 20, 1), "└", ink(p.proc))
+    let count = d.rows.len()
+    if count > 0 { ui.hit(cols(a, 14, 6), .Detail) }
+    let position = "${min(d.selected + 1, count)}/$count"
+    let end = sat_sub(a.w, 3 + width(position))
+    ui.proc_actions(cols(a, 21, sat_sub(end, 21)), a.w > 60, a.w > 55, count > 0, true)
+    ui.text(cols(a, end, 1), "┘", ink(p.proc))
+    ui.text(cols(a, end + 1, width(position)), position, bold(p.title))
+    ui.text(right(a, 2), "└", ink(p.proc))
+}
+
+/// The terminate, kill and signals tabs that fit in `a`, dimmed when there is no target.
+priv fn Ui.proc_actions(mut ui: Ui, a: Rect, terminate: bool, kill: bool, enabled: bool, bottom: bool) {
+    let p = ui.p
+    let shown: [bool; 3] = [terminate, kill, true]
+    let labels: [str; 3] = ["terminate", "kill", "signals"]
+    let keys: [u32; 3] = ['t', 'k', 's']
+    let x: u64 = 0
+    for i in 0..3u64 {
+        if !shown[i] { continue }
+        let w = width(labels[i]) + 2
+        let cell = cols(a, x, w)
+        if cell.w < w { break }
+        if enabled {
+            ui.badge(cell, labels[i], keys[i], p.proc, bottom)
+        } else {
+            ui.text(cell, if bottom { "┘" } else { "┐" }, ink(p.proc))
+            ui.text(cols(cell, 1, w - 2), labels[i], ink(p.dim))
+            ui.text(right(cell, 1), if bottom { "└" } else { "┌" }, ink(p.proc))
+        }
+        x += w
+    }
+}
+
+priv fn proc_status(state: u8) -> str {
+    match state {
+        'R' => "Running",
+        'S' => "Sleeping",
+        'D' => "Waiting",
+        'Z' => "Zombie",
+        'T' => "Stopped",
+        't' => "Tracing",
+        'X' | 'x' => "Dead",
+        'K' => "Wakekill",
+        'P' => "Parked",
+        _ => "Unknown",
+    }
+}
+
+priv fn proc_find(d: Dashboard, id: ProcId) -> Option<u64> {
+    for i in 0..d.processes.len() {
+        if d.processes[i].pid == id.pid && d.processes[i].start == id.start { return .Some(i) }
+    }
+    .None
+}
+
+priv fn proc_parent_name(d: Dashboard, ppid: i32) -> str {
+    for i in 0..d.processes.len() {
+        if d.processes[i].pid == ppid { return d.processes[i].name.clone() }
+    }
+    "$ppid"
+}
+
+priv fn Ui.proc_detail(mut ui: Ui, a: Rect, d: Dashboard, id: ProcId) {
+    let p = ui.p
+    let found = proc_find(d, id)
+    let split = max(a.w / 3, sat_sub(a.w, 121))
+    let info = cols(a, split + 2, sat_sub(a.w, split + 3))
+    let divider = row(a, DETAIL_ROWS)
+    ui.text(divider, "├", ink(p.proc))
+    ui.repeat(cols(divider, 1, sat_sub(a.w, 2)), '─', p.proc)
+    ui.text(right(divider, 1), "┤", ink(p.proc))
+    ui.text(cols(divider, split, 1), "┴", ink(p.divider))
+    ui.badge(cols(divider, 2, 7), "⁴proc", '4', p.proc, false)
+    ui.text(cols(divider, 3, 1), "⁴", bold(p.hot))
+    ui.text(cols(a, split, 1), "┬", ink(p.proc))
+    for i in 1..DETAIL_ROWS { ui.text(cols(row(a, i), split, 1), "│", ink(p.divider)) }
+    let pid = "${id.pid}"
+    ui.text(cols(a, 2, 1), "┐", ink(p.proc))
+    ui.text(cols(a, 3, sat_sub(split, 4)), pid, bold(p.title))
+    let name_x = 3 + width(pid)
+    ui.text(cols(a, name_x, 1), "┌", ink(p.proc))
+    if found is .Some(t) {
+        let name = proc_prefix(d.processes[t].name, sat_sub(split, name_x + 4))
+        if !name.is_empty() {
+            ui.text(cols(a, name_x + 1, 1), "┐", ink(p.proc))
+            ui.text(cols(a, name_x + 2, width(name)), name, bold(p.title))
+            ui.text(cols(a, name_x + 2 + width(name), 1), "┌", ink(p.proc))
+        }
+    }
+    // The actions apply to the selected row, so they dim when it is another process.
+    let enabled = false
+    if d.rows.get_view(d.selected) is .Some(r) {
+        if d.processes.get_view(r.index) is .Some(t) { enabled = t.pid == id.pid && t.start == id.start }
+    }
+    ui.proc_actions(cols(info, 0, sat_sub(info.w, 9)), a.w > 55, true, enabled, false)
+    ui.text(right(a, 10), "┐", ink(p.proc))
+    ui.button(right(a, 9), "hide ↵", .HideDetail, p.title)
+    ui.text(right(a, 4), "↵", bold(p.hot))
+    ui.text(right(a, 3), "┌", ink(p.proc))
+    if found is .Some(t) {
+        ui.proc_facts(rect(a.x + 1, a.y + 1, sat_sub(split, 1), DETAIL_ROWS - 1), info, d, t)
+    } else {
+        ui.text(row(info, 1), "PID ${id.pid} exited", ink(p.dim))
+    }
+}
+
+/// The detail pane's CPU chart and the facts beside it, for process `t`.
+priv fn Ui.proc_facts(mut ui: Ui, chart: Rect, info: Rect, d: Dashboard, t: u64) {
+    let p = ui.p
+    let task = d.processes[t]
+    let labels: [str; 6] = ["Status:", "Elapsed:", "Parent:", "User:", "Threads:", "Nice:"]
+    let values: [str; 6] = [
+        proc_status(task.state), elapsed_text(task.elapsed), proc_parent_name(d, task.ppid),
+        task.user.clone(), "${task.threads}", "${task.nice}",
+    ]
+    let fit = max(min(info.w / 10, 6), 1)
+    let size = info.w / fit
+    for i in 0..fit {
+        let field = cols(info, i * size, size)
+        ui.text(proc_centered(row(field, 1), labels[i]), labels[i], bold(p.title))
+        let color = if i == 0 && task.state == 'R' { p.misc } else { p.main }
+        ui.text(proc_centered(row(field, 2), values[i]), values[i], ink(color))
+    }
+    let scale = d.cpu_scale()
+    ui.proc_graph(chart, task.cpu_history, scale)
+    ui.text(chart, "${proc_cpu_text(task.cpu * scale.to_f64())}%", bold(p.title))
+    ui.text(row(chart, 2), "C", ink(p.main))
+    ui.text(row(chart, 3), "P", ink(p.main))
+    ui.text(row(chart, 4), "U", ink(p.main))
+
+    let memory = row(info, 4)
+    let third = div_ceil(memory.w, 3)
+    let share = "${if fit > 4 { "Memory: " } else { "M:" }}${proc_cpu_text(percent(task.rss, d.system.mem_total))}% "
+    ui.text(right(cols(memory, 0, sat_sub(third, 2)), width(share)), share, bold(p.title))
+    let graph = cols(memory, sat_sub(third, 2), third)
+    ui.repeat(graph, '⣀', p.dim)
+    let rss = d.history.detail_mem
+    // Twice the first size seen keeps the graph's scale steady.
+    let first = task.rss
+    for i in 0..rss.len() {
+        if rss.newest(rss.len() - 1 - i) is .Some(n) && n != 0 {
+            first = n
+            break
+        }
+    }
+    let top = sat_mul(first, 2)
+    if d.system.mem_total > 0 { top = min(top, d.system.mem_total) }
+    ui.graph(graph, rss, top, .Process, false)
+    ui.text(cols(memory, sat_sub(third * 2, 1), third), short_bytes(task.rss), bold(p.title))
+    ui.proc_command_lines(info, task)
+}
+
+/// The command wrapped over up to three lines, the first one lower when it fits on one.
+priv fn Ui.proc_command_lines(mut ui: Ui, info: Rect, task: Process) {
+    let look = ink(ui.p.main)
+    let bracketed = if task.command.is_empty() { "[${task.name}]" } else { "" }
+    let cmd: view str = if task.command.is_empty() { bracketed } else { task.command }
+    let chunk = sat_sub(info.w, 3)
+    let offset: u64 = if width(cmd) <= chunk { 1 } else { 0 }
+    let letters: [str; 3] = ["C", "M", "D"]
+    let at: u64 = 0
+    for i in 0..3u64 {
+        let y = i + 5
+        ui.text(row(info, y), letters[i], look)
+        if at < cmd.len() {
+            let line = proc_prefix(cmd[at..cmd.len()], chunk)
+            ui.text(proc_centered(cols(row(info, y + offset), 2, chunk), line), line, look)
+            at += line.len()
+        }
+    }
+}

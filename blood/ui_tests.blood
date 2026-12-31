@@ -1,0 +1,370 @@
+/// Ports of the Rust UI tests, plus a sweep that would trap on any unguarded subtraction.
+namespace pybtop
+
+priv fn uit_render(mut d: Dashboard, w: u64, h: u64) -> Ui {
+    let ui = Ui.new(w, h)
+    ui.draw(mut d)
+    ui
+}
+
+priv fn uit_span(ui: Ui, a: Rect) -> str {
+    let out = ""
+    for x in a.x..a.right() { out.push(terminal.cell_text(ui.g, x, a.y)) }
+    out
+}
+
+priv fn uit_line(ui: Ui, y: u64) -> str { uit_span(ui, rect(0, y, ui.g.cols, 1)) }
+
+priv fn uit_find(hits: Vec<Hit>, action: Action) -> Option<Rect> {
+    for h in hits { if h.action == action { return .Some(h.area) } }
+    .None
+}
+
+priv fn uit_target(hits: Vec<Hit>, action: Action) -> Rect { uit_find(hits, action) ?? rect(9999, 9999, 0, 0) }
+
+priv fn uit_fg(ui: Ui, x: u64, y: u64) -> terminal.Color { terminal.cell_style(ui.g, x, y).fg }
+priv fn uit_bg(ui: Ui, x: u64, y: u64) -> terminal.Color { terminal.cell_style(ui.g, x, y).bg }
+priv fn uit_bold(ui: Ui, x: u64, y: u64) -> bool { terminal.attr_has(terminal.cell_style(ui.g, x, y).attr, terminal.ATTR_BOLD) }
+
+priv fn uit_series(values: [u64]) -> Series {
+    let s = Series {}
+    for v in values { s.push(v, 1000) }
+    s
+}
+
+priv fn uit_has_rgb(ui: Ui) -> bool {
+    for y in 0..ui.g.rows {
+        for x in 0..ui.g.cols { if uit_fg(ui, x, y) is .Rgb { .. } { return true } }
+    }
+    false
+}
+
+test "odd history is right aligned and mirrored within and across rows" {
+    let ui = Ui.new(3, 4)
+    ui.p = Palette.new(true)
+    let history = uit_series([200, 100, 0])
+    ui.graph(rect(0, 0, 3, 2), history, 200, .Cpu, false)
+    ui.graph(rect(0, 2, 3, 2), history, 200, .Cpu, true)
+    assert uit_line(ui, 0) == " ⢸ "
+    assert uit_line(ui, 1) == " ⣸⣇"
+    assert uit_line(ui, 2) == " ⢹⡏"
+    assert uit_line(ui, 3) == " ⢸ "
+    assert !uit_has_rgb(ui)
+}
+
+test "clipped graph keeps sample positions and meter uses rounded thresholds" {
+    let ui = Ui.new(3, 2)
+    let p = ui.p
+    ui.graph(rect(0, 0, 4, 1), uit_series([99, 0, 0, 5, 30, 60, 100, 0, 0]), 100, .Cpu, false)
+    ui.meter(rect(0, 1, 3, 1), 66.9, .Cpu)
+    assert uit_line(ui, 0) == "⣀⣠⣾"
+    assert uit_line(ui, 1) == "■■■"
+    assert uit_fg(ui, 1, 0) == p.color(.Cpu, 30.0)
+    assert uit_fg(ui, 0, 1) == p.color(.Cpu, 33.0)
+    assert uit_fg(ui, 1, 1) == p.dim
+    assert uit_fg(ui, 2, 1) == p.dim
+}
+
+test "text patches each cell's own weight and background" {
+    let ui = Ui.new(6, 1)
+    let p = ui.p
+    ui.text(rect(1, 0, 1, 1), "x", Ink { fg: p.hot, bold: true, bg: .Some(p.selected_bg) })
+    ui.text(rect(0, 0, 6, 1), "a界bc", ink(p.main))
+    assert uit_line(ui, 0) == "a界bc "
+    assert !uit_bold(ui, 0, 0) && uit_bold(ui, 1, 0) && !uit_bold(ui, 3, 0)
+    assert uit_bg(ui, 1, 0) == p.selected_bg
+    assert uit_bg(ui, 3, 0) == uit_bg(ui, 0, 0)
+    ui.text(rect(0, 0, 2, 1), "a界", ink(p.main))
+    assert uit_fg(ui, 0, 0) == p.main
+}
+
+test "bottom cpu keeps controls and both gpu rows on compact screens" {
+    let d = Dashboard { clock: "12:34:56", interval: 2000, preset: .Some(2), cpu_bottom: true, show_gpu: true }
+    d.gpus.push(Gpu {
+        utilization: .Some(92), mem_used: 2 << 30, mem_total: 8 << 30, temp_c: .Some(73), power_w: .Some(95.5),
+    })
+    d.gpus.push(Gpu {})
+    d.system.cores = Vec.filled(32, 50.0)
+    d.system.temp_c = .Some(54.0)
+    d.history.gpus.push(uit_series([100, 100]))
+    d.history.gpus.push(uit_series([50, 50]))
+    let ui = Ui.new(80, 24)
+    ui.cpu(rect(0, 14, 80, 10), d)
+    let controls: [Action; 4] = [.Key('m'), .Key('p'), .Interval(false), .Interval(true)]
+    for action in controls { assert uit_target(ui.hits, action).y == 23 }
+    let bar = uit_line(ui, 23)
+    assert bar.contains("┘¹cpu└") && bar.contains("┘preset 2└")
+    assert bar.contains("12:34:56") && bar.contains("- 2000ms +")
+    assert uit_line(ui, 19).contains("gpu-totals")
+    let first = uit_line(ui, 20)
+    let metrics: [str; 5] = ["GPU0", "92%", "2.0G/8.0G", "73°C", "95.5W"]
+    for metric in metrics { assert first.contains(metric) }
+    assert uit_line(ui, 21).contains("GPU1 N/A")
+}
+
+test "compact panels fit swap and keep long interface controls clickable" {
+    let d = Dashboard { show_disks: true, io_mode: true }
+    d.system.mem_total = 8 << 30
+    d.system.swap_total = 1 << 30
+    d.system.disks.push(Disk { mount: "/", read_bps: 1024 })
+    d.system.networks.push(Network { name: "long-interface" })
+    let ui = Ui.new(36, 12)
+    ui.p = Palette.new(true)
+    ui.memory(rect(0, 0, 36, 5), d)
+    ui.network(rect(0, 5, 36, 7), d)
+    assert uit_span(ui, rect(19, 2, 16, 1)).contains("R1.0K/s")
+    assert uit_span(ui, rect(19, 3, 16, 1)).contains("swap")
+    assert uit_span(ui, rect(19, 3, 16, 1)).contains("0B/1.0G")
+    let keys: [u32; 7] = ['d', 'i', 'b', 'n', 'z', 'a', 'y']
+    for key in keys {
+        let spot = uit_target(ui.hits, .Key(key))
+        assert spot.w > 0 && spot.y < 12
+        assert uit_span(ui, spot).contains(std.text.from_scalar(key))
+    }
+}
+
+test "compact columns track their values and leave the scrollbar clickable" {
+    let d = Dashboard { query: std.text.repeat("界", 80) }
+    let task = Process { pid: 1234, start: 7, name: "worker", user: "alice", command: "run" }
+    task.cpu_history.push(100.0)
+    task.cpu_history.push(100.0)
+    d.processes.push(move task)
+    for _ in 0..20u64 { d.rows.push(ProcessRow { threads: 9876, cpu: 12.3 }) }
+    let widths: [u64; 8] = [44, 55, 56, 70, 71, 74, 75, 90]
+    for w in widths {
+        let ui = Ui.new(w, 16)
+        ui.p = Palette.new(true)
+        ui.processes(ui.area(), mut d)
+        assert uit_find(ui.hits, .SortBy(.Command)).is_some() == (w > 55)
+        assert uit_find(ui.hits, .SortBy(.Threads)).is_some() == (w >= 75)
+        let values: [str; 5] = ["1", "w", "r", "9", "a"]
+        for i in 0..5u64 {
+            if uit_find(ui.hits, .SortBy(SORTS[i])) is .Some(spot) {
+                assert terminal.cell_text(ui.g, spot.x, 2) == values[i]
+            }
+        }
+        let cpu = uit_target(ui.hits, .SortBy(.Cpu))
+        assert terminal.cell_text(ui.g, cpu.x, 1) == "↓"
+        assert terminal.cell_text(ui.g, cpu.x - 1, 2) == "⣿"
+        assert terminal.cell_text(ui.g, cpu.x + 1, 2) == "1"
+        let clear = uit_target(ui.hits, .ClearFilter)
+        assert clear.right() < uit_target(ui.hits, .Left).x
+        assert uit_target(ui.hits, .Row(0)).right() == w - 2
+        assert uit_target(ui.hits, .Scroll(0)).x == w - 2
+    }
+}
+
+test "compact layout scrolls to absolute row even with details and gpu" {
+    let d = Dashboard {
+        panels: [true; 4], show_gpu: true, show_disks: true, selected: 99, detail: .Some(ProcId { pid: 99, start: 0 }),
+    }
+    d.gpus.push(Gpu {})
+    for i in 0..100u64 {
+        d.processes.push(Process { pid: i.to_i32(), name: "task$i" })
+        d.rows.push(ProcessRow { index: i })
+    }
+    let ui = uit_render(mut d, 80, 24)
+    let last = uit_target(d.targets, .Row(99))
+    assert d.scroll + d.page == 100
+    assert last.y == 22
+    let cpu = uit_target(d.targets, .SortBy(.Cpu))
+    assert uit_span(ui, cpu).contains("↓")
+    assert uit_target(d.targets, .Row(d.scroll)).y == cpu.y + 1
+    assert uit_bg(ui, last.x, last.y) == terminal.rgb(106, 47, 47)
+    d.selected = 0
+    d.tree = true
+    let _ = uit_render(mut d, 120, 40)
+    assert d.scroll == 0
+    for h in d.targets { assert !(h.action is .SortBy { .. }) && h.action != .Row(99) }
+    let _ = uit_render(mut d, 79, 24)
+    assert d.targets.is_empty()
+    assert d.page == 0
+}
+
+test "filter scrolls by display cells and shows the edit position" {
+    let d = Dashboard { panels: [true; 4], editing: true, query: "${std.text.repeat("λ", 80)}界x" }
+    d.filter_cursor = d.query.len() - 1
+    let ui = uit_render(mut d, 80, 24)
+    assert ui.g.cursor_visible
+    assert terminal.cell_text(ui.g, ui.g.cursor_col, ui.g.cursor_row) == "x"
+    assert terminal.cell_text(ui.g, ui.g.cursor_col - 2, ui.g.cursor_row) == "界"
+    d.filter_cursor = 2
+    ui.draw(mut d)
+    assert terminal.cell_text(ui.g, ui.g.cursor_col, ui.g.cursor_row) == "λ"
+    assert terminal.cell_text(ui.g, ui.g.cursor_col - 1, ui.g.cursor_row) == "λ"
+}
+
+test "network history is right aligned and can share a scale" {
+    let d = Dashboard { panels: [false, false, true, false], net_auto: true, low_color: true }
+    d.system.networks.push(Network {})
+    d.history.down.push(1 << 20, 100)
+    d.history.up.push(1 << 19, 100)
+    let ui = uit_render(mut d, 80, 24)
+    assert terminal.cell_text(ui.g, 51, 21) == "⢸"
+    assert terminal.cell_text(ui.g, 50, 21) == " "
+    assert !uit_has_rgb(ui)
+    d.net_sync = true
+    ui.draw(mut d)
+    assert terminal.cell_text(ui.g, 51, 21) == " "
+    assert terminal.cell_text(ui.g, 51, 12) == "⢹"
+}
+
+test "reference geometry and controls at 120 by 40" {
+    let d = Dashboard { panels: [true; 4], show_disks: true, show_gpu: true, clock: "12:34:56", interval: 2000 }
+    for _ in 0..4u64 { d.gpus.push(Gpu {}) }
+    d.system.cores = Vec.filled(16, 15.0)
+    d.system.networks.push(Network {})
+    let ui = uit_render(mut d, 120, 40)
+    assert uit_line(ui, 0).starts_with("╭─┐¹cpu┌──┐menu┌┐preset *┌")
+    assert uit_line(ui, 0).ends_with("┐- 2000ms +┌─╮")
+    assert uit_line(ui, 17).starts_with("╭─┐²mem┌")
+    assert uit_line(ui, 17).contains("╮╭─┐⁴proc┌")
+    assert uit_line(ui, 28).starts_with("╭─┐³net┌")
+    assert uit_line(ui, 39).ends_with("╯")
+    assert uit_target(d.targets, .Key('m')).x == 11
+    assert uit_target(d.targets, .Key('p')).x == 17
+    assert uit_target(d.targets, .Interval(true)).y == 0
+    assert uit_target(d.targets, .Key('d')).y == 17
+    assert uit_target(d.targets, .Key('n')).y == 28
+}
+
+test "panels reflow without overlaps or gaps" {
+    let d = Dashboard { show_gpu: true }
+    for _ in 0..12u64 { d.gpus.push(Gpu {}) }
+    let ui = Ui.new(80, 24)
+    for mask in 1..16u64 {
+        for i in 0..4u64 { d.panels[i] = (mask >> i) & 1 == 1 }
+        for flags in 0..8u64 {
+            d.cpu_bottom = flags & 1 != 0
+            d.proc_left = flags & 2 != 0
+            d.mem_below_net = flags & 4 != 0
+            let boxes = layout(ui.area(), d)
+            let covered: u64 = 0
+            for i in 0..4u64 {
+                let b = boxes[i]
+                covered += b.w * b.h
+                assert b.is_empty() != d.panels[i]
+                assert b.right() <= 80 && b.bottom() <= 24
+                for j in 0..i {
+                    let o = boxes[j]
+                    assert b.is_empty() || o.is_empty()
+                        || b.right() <= o.x || o.right() <= b.x || b.bottom() <= o.y || o.bottom() <= b.y
+                }
+            }
+            assert covered == 80 * 24
+            ui.draw(mut d)
+        }
+    }
+}
+
+/// Samples that are absent, partial or extreme by `level` (0, 1, 2), histories and lists out of step.
+priv fn uit_dashboard(level: u64) -> Dashboard {
+    let d = Dashboard {}
+    if level == 0 { return d }
+    let huge = level == 2
+    let top: u64 = if huge { std.u64.MAX } else { 3 << 30 }
+    let word = if huge { std.text.repeat("界a", 60) } else { "x" }
+    d.system.cores = Vec.filled(if huge { 257 } else { 1 }, if huge { 100.0 } else { 0.0 })
+    d.system.cpu_name = word.clone()
+    d.system.mem_total = if huge { 1 } else { top }
+    d.system.mem_used = top
+    d.system.swap_total = if huge { 1 } else { top }
+    d.system.swap_used = top
+    if huge {
+        d.system.cpu = 100.0
+        d.system.freq_mhz = std.u64.MAX
+        d.system.temp_c = .Some(-300.0)
+        d.system.battery = .Some("BAT 100%")
+        d.system.load = [99999.0; 3]
+        d.system.uptime = std.u64.MAX
+        d.clock = "23:59:59"
+        d.interval = 86400000
+        d.preset = .Some(9)
+        d.zero_rx = 1
+        d.query = word.clone()
+    }
+    for i in 0..(if huge { 20u64 } else { 1 }) {
+        d.gpus.push(Gpu {
+            name: word.clone(), utilization: .Some(100), temp_c: .Some(999), mem_used: top, mem_total: 1, power_w: .Some(99999.0),
+        })
+        d.system.disks.push(Disk { mount: "/$word$i/", total: 1, used: top, read_bps: top, write_bps: top })
+        if i % 2 == 0 {
+            d.history.gpus.push(uit_series([top, 0, 50]))
+            d.history.disk_busy.insert("/$word$i/", uit_series([top]))
+        }
+    }
+    d.system.networks.push(Network { name: word.clone(), ip: word.clone(), tx: top, down_bps: top, up_bps: top })
+    d.history.down = uit_series([top, 1])
+    d.history.detail_mem = uit_series([0, top])
+    d.history.cpu = uit_series([top, 0, 100])
+    for i in 0..(if huge { 60u64 } else { 1 }) {
+        let task = Process { pid: i.to_i32(), name: word.clone(), command: word.clone(), user: word.clone() }
+        task.rss = top
+        task.threads = top
+        task.cpu = if huge { 1.0e9 } else { 0.0 }
+        task.cpu_history.push(255.0)
+        d.processes.push(move task)
+        d.rows.push(ProcessRow { index: i * 2, depth: i, rss: top, threads: top, cpu: 1.0e9 })
+    }
+    d
+}
+
+/// Draws one data level at `w` by `h` for every panel mask, moving the flags along with each.
+priv fn uit_sweep(mut d: Dashboard, w: u64, h: u64, mut flags: u64) {
+    let ui = Ui.new(w, h)
+    for mask in 0..16u64 {
+        for i in 0..4u64 { d.panels[i] = (mask >> i) & 1 == 1 }
+        for _ in 0..4u64 {
+            // Coprime with 2^15, so the walk visits every flag combination.
+            flags = (flags + 12345) % 32768
+            let on: [bool; 15] = [false; 15]
+            for i in 0..15u64 { on[i] = (flags >> i) & 1 == 1 }
+            d.cpu_bottom = on[0]
+            d.proc_left = on[1]
+            d.mem_below_net = on[2]
+            d.show_gpu = on[3]
+            d.show_disks = on[4]
+            d.io_mode = on[5]
+            d.net_auto = on[6]
+            d.net_sync = on[7]
+            d.tree = on[8]
+            d.reverse = on[9]
+            d.per_core = on[10]
+            d.mem_bytes = on[11]
+            d.editing = on[12]
+            d.paused = on[13]
+            d.detail = if on[14] { Option.Some(ProcId { pid: (flags % 70).to_i32(), start: 0 }) } else { Option<ProcId>.None }
+            d.filter_cursor = d.query.floor_char_boundary(if on[3] { d.query.len() } else { flags % (d.query.len() + 1) })
+            d.sort = SORTS[flags % 8]
+            d.selected = flags % 100
+            d.scroll = flags % 77
+            ui.draw(mut d)
+            for hit in d.targets { assert hit.area.right() <= w && hit.area.bottom() <= h }
+        }
+    }
+}
+
+test "no size, panel mask, flag or missing data traps" (seed: u64) {
+    let flags = seed * 4096
+    for level in 0..3u64 {
+        let d = uit_dashboard(level)
+        for step in 0..12u64 {
+            // Every width from 80 and height from 24 is reached across the eight seeds.
+            uit_sweep(mut d, 80 + step * 8 + seed, 24 + (step * 5 + seed) % 40, mut flags)
+        }
+        uit_sweep(mut d, 80, 24, mut flags)
+        uit_sweep(mut d, 400, 24 + seed, mut flags)
+        uit_sweep(mut d, 80 + seed, 120, mut flags)
+    }
+}
+
+test "the smallest screens only ask to be resized" {
+    let d = uit_dashboard(2)
+    d.panels = [true; 4]
+    for w in 0..81u64 {
+        for h in 0..24u64 {
+            let _ = uit_render(mut d, w, h)
+            assert d.targets.is_empty()
+        }
+    }
+}

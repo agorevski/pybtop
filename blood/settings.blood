@@ -1,0 +1,285 @@
+/// Command line options and the persistent settings file.
+namespace pybtop
+
+pub const MIN_MS: u64 = 100
+pub const MAX_MS: u64 = 86_400_000
+pub const PRESETS: [[bool; 4]; 4] = [
+    [true, true, true, true],
+    [true, false, false, true],
+    [true, true, true, false],
+    [true, false, true, false],
+]
+priv const PANEL_NAMES: [str; 4] = ["cpu", "mem", "net", "proc"]
+priv const VERSION: str = "0.1.0"
+priv const USAGE: str = """
+    pybtop-blood — native Linux resource monitor
+    Usage: pybtop-blood [options]
+      -u, --update MS     Sampling interval (100–86400000 ms)
+      -p, --preset ID     0 all, 1 CPU/processes, 2 system, 3 CPU/network
+      -lc, --low-color    Use basic terminal colors (-t on, +t off)
+      --no-gpu            Start without loading NVIDIA libraries (5 enables GPU monitoring)
+      --debug             Print startup and drawing times on exit
+      --utf-force         Assume a UTF-8 terminal (already the default)
+      -v, --version       Print version
+      -h, --help          Show this help
+
+    Press ? for shortcuts, / for live process filtering, q to quit.
+    """
+
+@derive(Copy)
+pub struct Cli {
+    interval: Option<u64> = .None
+    preset: Option<u64> = .None
+    low_color: Option<bool> = .None
+    no_gpu: bool = false
+    debug: bool = false
+}
+
+pub enum Parsed {
+    Run { cli: Cli }
+    /// Text for stdout, without its final newline.
+    Print { text: str }
+    Bad { message: str }
+}
+
+priv fn settings_u64(s: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(s)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+priv fn settings_i64(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+/// Quoted as Rust's `{:?}` does.
+priv fn settings_quoted(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        let u: u32 = c
+        match u {
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '\t' => out.push("\\t"),
+            0 => out.push("\\0"),
+            _ => if settings_control(u) {
+                out.push("\\u{")
+                if u >= 16 { out.push_char(settings_hex(u >> 4)) }
+                out.push_char(settings_hex(u & 15))
+                out.push("}")
+            } else {
+                out.push_char(c)
+            },
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn settings_hex(n: u32) -> std.text.Char { std.text.Char(if n < 10 { '0' + n } else { 'a' + n - 10 }) }
+
+/// Unicode category Cc, as Rust's `char::is_control`.
+priv fn settings_control(c: u32) -> bool { c < 32 || (c >= 0x7f && c < 0xa0) }
+
+pub fn parse_args(args: Vec<str>) -> Parsed {
+    let cli = Cli {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        match arg {
+            "-h" | "--help" => { return .Print(USAGE.trim_end()) },
+            "-v" | "--version" => { return .Print("pybtop-blood $VERSION") },
+            "-p" | "--preset" => {
+                let id = if i < args.len() { settings_u64(args[i]) } else { Option<u64>.None }
+                i += 1
+                if id is .Some(n) && n <= 9 {
+                    cli.preset = .Some(min(n, PRESETS.len() - 1))
+                } else {
+                    return .Bad("Expected preset ID 0–9")
+                }
+            },
+            "-u" | "--update" => {
+                let ms = if i < args.len() { settings_i64(args[i]) } else { Option<i64>.None }
+                i += 1
+                if ms is .Some(n) {
+                    cli.interval = .Some(if n < 0 { MIN_MS } else { min(max(n.to_u64(), MIN_MS), MAX_MS) })
+                } else {
+                    return .Bad("Expected an update interval in milliseconds")
+                }
+            },
+            "-t" | "--tty_on" | "-lc" | "--low-color" => { cli.low_color = .Some(true) },
+            "+t" | "--tty_off" => { cli.low_color = .Some(false) },
+            "--no-gpu" => { cli.no_gpu = true },
+            "--debug" => { cli.debug = true },
+            "--utf-force" => {},
+            _ => { return .Bad("Unknown option ${settings_quoted(arg)}. Try --help.") },
+        }
+    }
+    .Run(cli)
+}
+
+priv fn settings_dir() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(base) { return .Some(std.path.join(base, "pybtop")) }
+    if std.sys.Env.var("HOME") is .Some(home) { return .Some(std.path.join(home, ".config/pybtop")) }
+    .None
+}
+
+pub struct Settings {
+    d: Dashboard
+    hide_kernel: bool = false
+    iface: str = ""
+}
+
+pub fn Settings.new() -> Settings {
+    Settings {
+        d: Dashboard {
+            panels: PRESETS[0],
+            interval: 2000,
+            mem_bytes: true,
+            show_gpu: true,
+            show_disks: true,
+            net_auto: true,
+            net_sync: true,
+        },
+    }
+}
+
+priv fn settings_read(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+pub fn Settings.load(cli: Cli) -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let s = Settings.new()
+    if settings_dir() is .Some(dir) {
+        if settings_read(std.path.join(dir, "blood.conf")) is .Some(text) {
+            s.apply(text)
+        } else if settings_read(std.path.join(dir, "btop.conf")) is .Some(text) {
+            s.apply(text)
+        }
+    }
+    s.d.interval = cli.interval ?? s.d.interval
+    s.d.low_color = cli.low_color ?? s.d.low_color
+    if cli.preset is .Some(id) { s.apply_preset(id) }
+    s
+}
+
+pub fn Settings.apply_preset(mut s: Settings, id: u64) {
+    s.d.preset = .Some(id)
+    s.d.panels = PRESETS[id]
+    s.d.cpu_bottom = id == 1
+    s.d.proc_left = false
+    s.d.mem_below_net = false
+}
+
+priv fn settings_unquote(s: str) -> view str {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && s.byte(from) == '"' { from += 1 }
+    while to > from && s.byte(to - 1) == '"' { to -= 1 }
+    s[from..to]
+}
+
+priv fn settings_flag(v: str, mut on: bool) {
+    match v {
+        "True" | "true" => { on = true },
+        "False" | "false" => { on = false },
+        _ => {},
+    }
+}
+
+priv fn settings_sort(v: str) -> Sort {
+    for s in SORTS {
+        if s.label() == v { return s }
+    }
+    .Lazy
+}
+
+/// Takes every known `key = value` line of `text`; anything else keeps its current value.
+pub fn Settings.apply(mut s: Settings, text: str) {
+    for line in text.lines_views() {
+        let eq = line.find("=") ?? std.u64.MAX
+        if eq == std.u64.MAX { continue }
+        let v = settings_unquote(line[eq + 1..].trim_view())
+        match line[0..eq].trim_view() {
+            "shown_boxes" => {
+                let shown = v.words_views()
+                for i in 0..4u64 {
+                    s.d.panels[i] = false
+                    for word in shown {
+                        if word == PANEL_NAMES[i] { s.d.panels[i] = true }
+                    }
+                }
+            },
+            "update_ms" => { s.d.interval = min(max(settings_u64(v) ?? s.d.interval, MIN_MS), MAX_MS) },
+            "proc_tree" => settings_flag(v, mut s.d.tree),
+            "cpu_bottom" => settings_flag(v, mut s.d.cpu_bottom),
+            "proc_left" => settings_flag(v, mut s.d.proc_left),
+            "mem_below_net" => settings_flag(v, mut s.d.mem_below_net),
+            "proc_sorting" => { s.d.sort = settings_sort(v) },
+            "proc_reversed" => settings_flag(v, mut s.d.reverse),
+            "proc_per_core" => settings_flag(v, mut s.d.per_core),
+            "proc_mem_bytes" => settings_flag(v, mut s.d.mem_bytes),
+            "proc_filter_kernel" => settings_flag(v, mut s.hide_kernel),
+            "show_disks" => settings_flag(v, mut s.d.show_disks),
+            "show_gpu_info" => { s.d.show_gpu = v != "Off" },
+            "io_mode" => settings_flag(v, mut s.d.io_mode),
+            "net_auto" => settings_flag(v, mut s.d.net_auto),
+            "net_sync" => settings_flag(v, mut s.d.net_sync),
+            "net_iface" => { s.iface = v.to_owned() },
+            "force_tty" => settings_flag(v, mut s.d.low_color),
+            _ => {},
+        }
+    }
+}
+
+priv fn settings_push(mut out: str, key: str, on: bool) {
+    out.push(key)
+    out.push(if on { " = True\n" } else { " = False\n" })
+}
+
+pub fn Settings.serialize(s: Settings) -> str {
+    let out = "shown_boxes = \""
+    let first = true
+    for i in 0..4u64 {
+        if s.d.panels[i] {
+            if !first { out.push(" ") }
+            out.push(PANEL_NAMES[i])
+            first = false
+        }
+    }
+    out.push("\"\nupdate_ms = ${s.d.interval}\nproc_sorting = \"${s.d.sort.label()}\"\n")
+    out.push(if s.d.show_gpu { "show_gpu_info = \"Auto\"\n" } else { "show_gpu_info = \"Off\"\n" })
+    out.push("net_iface = \"${s.iface}\"\n")
+    settings_push(mut out, "cpu_bottom", s.d.cpu_bottom)
+    settings_push(mut out, "proc_left", s.d.proc_left)
+    settings_push(mut out, "mem_below_net", s.d.mem_below_net)
+    settings_push(mut out, "proc_tree", s.d.tree)
+    settings_push(mut out, "proc_reversed", s.d.reverse)
+    settings_push(mut out, "proc_per_core", s.d.per_core)
+    settings_push(mut out, "proc_mem_bytes", s.d.mem_bytes)
+    settings_push(mut out, "proc_filter_kernel", s.hide_kernel)
+    settings_push(mut out, "show_disks", s.d.show_disks)
+    settings_push(mut out, "io_mode", s.d.io_mode)
+    settings_push(mut out, "net_auto", s.d.net_auto)
+    settings_push(mut out, "net_sync", s.d.net_sync)
+    settings_push(mut out, "force_tty", s.d.low_color)
+    out
+}
+
+/// Replaces blood.conf in one step; does nothing without a home directory.
+pub fn save_settings(text: str) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if settings_dir() is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(std.path.join(dir, "blood.conf"), text)?
+    }
+}

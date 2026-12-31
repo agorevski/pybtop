@@ -1,0 +1,361 @@
+/// Samples every process from /proc, and orders, filters and folds the samples into table rows.
+namespace pybtop
+
+@derive(Copy)
+pub struct ProcPast {
+    ticks: u64
+    history: CpuHistory
+}
+
+/// Rust's `take(64 * 1024)`; also the size of the file buffer, so one read takes a whole file.
+priv const PROC_READ_LIMIT: u64 = 65536
+priv const PROC_DIR_BUFFER: u64 = 32768
+priv const PROC_PASSWD_BUFFER: u64 = 16384
+
+/// Keeps its buffers and tables between samples, so a steady tick allocates little beyond its result.
+pub struct ProcessSampler {
+    previous: Map<ProcId, ProcPast> = Map.new()
+    /// Last tick's table, emptied and refilled so its storage is reused.
+    spare: Map<ProcId, ProcPast> = Map.new()
+    last_sample: Option<u64> = .None
+    entries: Vec<u8> = []
+    text: Vec<u8> = []
+    passwd: Vec<u8> = []
+    path: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// `passwd` belongs to the caller: getpwuid_r leaves pointers into it in `record`.
+priv fn proc_user_name(uid: u32, mut passwd: Vec<u8>) -> str needs { Sys } {
+    if passwd.len() < PROC_PASSWD_BUFFER { passwd.resize_u8(PROC_PASSWD_BUFFER, 0) }
+    let record: [u64; 6] = [0; 6]
+    let found: u64 = 0
+    let size = std.ffi.CSize.from_u64(PROC_PASSWD_BUFFER)
+    let code = Sys.getpwuid_r(uid, mut record, mut passwd.view_of_mut(), size, mut found)
+    if code == 0 && found != 0 && record[0] != 0 {
+        return printable(c_text(record[0]), true)
+    }
+    "$uid"
+}
+
+/// `printable` for short names: clean ASCII up to 23 bytes fits inside the `str`, with no allocation.
+priv fn proc_name(d: [u8]) -> str {
+    for b in d {
+        if b < 32 || b >= 127 { return printable(d, true) }
+    }
+    std.text.from_utf8_slice(d) ?? printable(d, true)
+}
+
+/// The name and the fields after it. The name can itself hold spaces, newlines and parentheses.
+priv fn proc_stat_parts(d: [u8]) -> Option<([u8], [u8])> from { d } {
+    let open: u64 = 0
+    while open < d.len() && d[open] != '(' { open += 1 }
+    let close = d.len()
+    while close > open && d[close - 1] != ')' { close -= 1 }
+    if close <= open + 1 { return .None }
+    .Some((d[open + 1..close - 1], d[close..]))
+}
+
+priv fn proc_num(field: Option<[u8]>) -> Option<u64> {
+    if field is .Some(f) { parse_num(f) } else { .None }
+}
+
+priv fn proc_i32(field: Option<[u8]>) -> Option<i32> {
+    let .Some(f) = field else { return .None }
+    let .Some(n) = parse_int(f) else { return .None }
+    if n >= -2147483648 && n <= 2147483647 { .Some(n.to_i32()) } else { .None }
+}
+
+/// The start time (field 22) of the process now holding `pid`.
+pub fn start_ticks(pid: i32) -> Option<u64> needs { Sys } {
+    let f = FileBuf {}
+    if !f.load("/proc/$pid/stat", ANY_SIZE) { return .None }
+    let .Some(parts) = proc_stat_parts(f.bytes()) else { return .None }
+    let at: u64 = 0
+    proc_num(nth_field(parts.1, mut at, 19))
+}
+
+/// One /proc/PID/stat line, with its user and system ticks added up.
+priv fn proc_parse_stat(pid: i32, line: [u8], page_size: u64) -> Option<(Process, u64)> {
+    let parts = proc_stat_parts(line)?
+    let d = parts.1
+    let at: u64 = 0
+    let state = next_field(d, mut at)?[0]
+    if !((state >= 'a' && state <= 'z') || (state >= 'A' && state <= 'Z')) { return .None }
+    let ppid = proc_i32(next_field(d, mut at))?
+    let flags = proc_num(nth_field(d, mut at, 4))? // field 9
+    let utime = proc_num(nth_field(d, mut at, 4))? // 14
+    let stime = proc_num(next_field(d, mut at))?
+    let nice = proc_i32(nth_field(d, mut at, 3))? // 19
+    let threads = proc_num(next_field(d, mut at))?
+    let start = proc_num(nth_field(d, mut at, 1))? // 22
+    let pages = proc_num(nth_field(d, mut at, 1))? // 24
+    let p = Process {
+        pid, ppid, state, nice, threads, start,
+        name: proc_name(parts.0),
+        rss: sat_mul(pages, page_size),
+        kernel: (flags & 0x0020_0000) != 0, // PF_KTHREAD
+    }
+    .Some((move p, sat_add(utime, stime)))
+}
+
+priv fn proc_sysconf(key: i32, fallback: u64) -> u64 needs { Sys } {
+    let v = Sys.sysconf(key)
+    if v > 0 { v.to_u64() } else { fallback }
+}
+
+priv fn proc_update_usage(mut p: Process, ticks: u64, previous: Option<u64>, capacity: f64, uptime: f64, hz: f64) {
+    if previous is .Some(before) && capacity > 0.0 {
+        p.cpu = std.f64.min(100.0 * sat_sub(ticks, before).to_f64() / capacity, 100.0)
+    }
+    if uptime > 0.0 {
+        let age_ticks = uptime * hz - p.start.to_f64()
+        p.elapsed = (age_ticks / hz).to_u64()
+        p.cumulative = ticks.to_f64() / std.f64.max(age_ticks, 1.0)
+    }
+}
+
+/// Reads the NUL-terminated `path` below `dir` into `text`, answering its length. A procfs read
+/// returns everything that fits, so a short one is the whole file and needs no second read for EOF.
+priv fn proc_read(dir: i32, path: std.bytes.Bytes, mut text: Vec<u8>) -> Option<u64> needs { Sys } {
+    let fd = Sys.openat(dir, path.view_of(), 0x80000, 0)
+    if fd < 0 { return .None }
+    let n = Sys.read(fd, mut text.view_of_mut())
+    let _ = Sys.close(fd)
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+priv fn proc_uptime() -> f64 needs { Sys } {
+    let f = FileBuf {}
+    if !f.load("/proc/uptime", ANY_SIZE) { return 0.0 }
+    let at: u64 = 0
+    let .Some(field) = next_field(f.bytes(), mut at) else { return 0.0 }
+    std.num.parse_f64_bytes(field) ?? 0.0
+}
+
+/// The PID a directory entry's NUL-terminated name spells; `None` for anything else in /proc.
+priv fn proc_entry_pid(name: [u8]) -> Option<i32> {
+    let end: u64 = 0
+    while end < name.len() && name[end] != 0 { end += 1 }
+    if end == 0 || name[0] < '0' || name[0] > '9' { return .None }
+    proc_i32(.Some(name[0..end]))
+}
+
+/// Every process in the kernel's own /proc order, which breaks ties between equal sort keys.
+pub fn ProcessSampler.sample(mut s: ProcessSampler) -> Vec<Process> needs { Sys, std.os.FdAtSys } {
+    // O_DIRECTORY | O_CLOEXEC
+    let dir = Sys.openat(-100, b"/proc\0", 0x90000, 0)
+    if dir < 0 { return [] }
+    let now = std.perf.now_ns()
+    let hz = proc_sysconf(2, 100).to_f64() // _SC_CLK_TCK
+    let cores = proc_sysconf(84, 1).to_f64() // _SC_NPROCESSORS_ONLN
+    let page_size = proc_sysconf(30, 4096) // _SC_PAGESIZE
+    let capacity = if s.last_sample is .Some(last) {
+        sat_sub(now, last).to_f64() / 1000000000.0 * hz * cores
+    } else {
+        0.0
+    }
+    let uptime = proc_uptime()
+    if s.entries.len() == 0 {
+        s.entries.resize_u8(PROC_DIR_BUFFER, 0)
+        s.text.resize_u8(PROC_READ_LIMIT, 0)
+    }
+    let users: Map<u32, str> = Map.new()
+    let processes = Vec.with_capacity<Process>(s.previous.len() + 16)
+    s.spare.clear()
+    while true {
+        let filled = std.os.getdents64(dir, mut s.entries.view_of_mut()) ?? 0
+        if filled <= 0 { break }
+        let end = filled.to_u64()
+        let at: u64 = 0
+        while at < end {
+            // struct linux_dirent64: the record length is at byte 16, the name at 19.
+            let record = s.entries.view_of()[at..end]
+            let len = record[16].to_u64() + record[17].to_u64() * 256
+            at += len
+            let .Some(pid) = proc_entry_pid(record[19..len]) else { continue }
+            s.path.clear()
+            s.path.push_i64(pid.to_i64())
+            let stem = s.path.len()
+            s.path.push_bytes(b"/stat\0")
+            let .Some(size) = proc_read(dir, s.path, mut s.text) else { continue }
+            let .Some(parsed) = proc_parse_stat(pid, s.text.view_of()[0..size], page_size) else { continue }
+            let (p, ticks) = move parsed
+
+            s.path.truncate(stem)
+            s.path.push_byte(0)
+            let meta: [u64; 32] = [0; 32]
+            // AT_SYMLINK_NOFOLLOW, STATX_UID; stx_uid is at byte 20.
+            if Sys.statx(dir, s.path.view_of(), 0x100, 0x8, mut meta) != 0 { continue }
+            let uid = word_u32(meta, 20)
+            if users.get_view(uid) is .Some(name) {
+                p.user = name.to_owned()
+            } else {
+                let name = proc_user_name(uid, mut s.passwd)
+                p.user = name.clone()
+                users.insert(uid, move name)
+            }
+
+            if !p.kernel {
+                s.path.truncate(stem)
+                s.path.push_bytes(b"/cmdline\0")
+                if proc_read(dir, s.path, mut s.text) is .Some(size) {
+                    let n = size
+                    while n > 0 && s.text[n - 1] == 0 { n -= 1 }
+                    p.command = printable(s.text.view_of()[0..n], true)
+                }
+            }
+
+            let id = p.id()
+            let before = s.previous.get_cloned(id)
+            if before is .Some(past) {
+                proc_update_usage(mut p, ticks, .Some(past.ticks), capacity, uptime, hz)
+                p.cpu_history = past.history
+            } else {
+                proc_update_usage(mut p, ticks, .None, capacity, uptime, hz)
+            }
+            p.cpu_history.push(p.cpu)
+            s.spare.insert(id, ProcPast { ticks, history: p.cpu_history })
+            processes.push(move p)
+        }
+    }
+    let _ = Sys.close(dir)
+    std.mem.swap(mut s.previous, mut s.spare)
+    s.last_sample = .Some(now)
+    processes
+}
+
+priv fn proc_sort(mut indices: Vec<u64>, processes: Vec<Process>, sort: Sort, reverse: bool, scale: f64) {
+    match sort {
+        .Pid => indices.sort_by_key { i => processes[i].pid },
+        .Program => indices.sort_by_key { i => processes[i].name.lower() },
+        .Command => indices.sort_by_key { i =>
+            if processes[i].command.is_empty() { processes[i].name.lower() } else { processes[i].command.lower() }
+        },
+        .User => indices.sort_by_key { i => processes[i].user.lower() },
+        .Threads => indices.sort_by { a, b => processes[b].threads.cmp(processes[a].threads) },
+        .Memory => indices.sort_by { a, b => processes[b].rss.cmp(processes[a].rss) },
+        .Cpu => indices.sort_by { a, b => processes[b].cpu.cmp(processes[a].cpu) },
+        .Lazy => indices.sort_by { a, b => processes[b].cumulative.cmp(processes[a].cumulative) },
+    }
+    if reverse {
+        indices.reverse()
+    } else if sort == .Lazy {
+        proc_promote_bursts(mut indices, processes, scale)
+    }
+}
+
+/// Keeps lifetime ordering, promoting bursts relative to the top six processes.
+priv fn proc_promote_bursts(mut indices: Vec<u64>, processes: Vec<Process>, scale: f64) {
+    let peak = 10.0
+    let target = 30.0
+    let offset: u64 = 0
+    let moves: u64 = 0
+    for i in 0..indices.len() {
+        let cpu = processes[indices[i]].cpu * scale
+        if i < 6 {
+            peak = std.f64.max(peak, cpu)
+        } else if i == 6 {
+            target = if peak > 30.0 { peak } else { 10.0 }
+        }
+        if i == offset && cpu > 30.0 {
+            offset += 1
+        } else if cpu > target {
+            std.slice.rotate(mut indices.view_of_mut(), offset, i, i + 1)
+            moves += 1
+            if moves == 10 { break }
+        }
+    }
+}
+
+priv fn proc_row(index: u64, p: Process, scale: f64) -> ProcessRow {
+    ProcessRow { index, rss: p.rss, threads: p.threads, cpu: p.cpu * scale }
+}
+
+@derive(Copy)
+struct ProcVisit {
+    index: u64
+    depth: u64
+    /// The collapsed row that hides this process and counts its usage.
+    folded: Option<u64>
+}
+
+priv fn proc_tree_rows(mut d: Dashboard, indices: Vec<u64>, collapsed: Set<i32>, scale: f64) {
+    let visible = Set.with_capacity<i32>(indices.len())
+    for i in indices { let _ = visible.insert(d.processes[i].pid) }
+    let children: Map<i32, Vec<u64>> = Map.new()
+    let order = Vec.with_capacity<u64>(indices.len() * 2)
+    for i in indices {
+        let p = d.processes[i]
+        if p.ppid != p.pid && visible.contains(p.ppid) {
+            children.push_entry(p.ppid, i)
+        } else {
+            order.push(i)
+        }
+    }
+    // After the roots, every process again: a parent cycle has no root of its own.
+    for i in indices { order.push(i) }
+
+    // Walk iteratively; hidden descendants contribute to the outermost collapsed row.
+    let stack: Vec<ProcVisit> = []
+    let seen = Vec.filled(d.processes.len(), false)
+    for root in order {
+        if seen[root] { continue }
+        stack.push(ProcVisit { index: root, depth: 0, folded: .None })
+        while stack.len() > 0 {
+            let v = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if seen[v.index] { continue }
+            seen[v.index] = true
+            let p = d.processes[v.index]
+            let kids = children.get_view(p.pid)
+            let folded = v.folded
+            if folded is .Some(target) {
+                d.rows[target].rss = sat_add(d.rows[target].rss, p.rss)
+                d.rows[target].threads = sat_add(d.rows[target].threads, p.threads)
+                d.rows[target].cpu += p.cpu * scale
+            } else {
+                let r = proc_row(v.index, p, scale)
+                r.depth = v.depth
+                r.has_children = kids.is_some()
+                r.collapsed = r.has_children && collapsed.contains(p.pid)
+                if r.collapsed { folded = .Some(d.rows.len()) }
+                d.rows.push(r)
+            }
+            if kids is .Some(list) {
+                for k in 0..list.len() {
+                    stack.push(ProcVisit { index: list[list.len() - 1 - k], depth: v.depth + 1, folded })
+                }
+            }
+        }
+    }
+    if d.reverse { d.rows.reverse() }
+}
+
+/// Refills `d.rows` from `d.processes` under the current filter, order and view.
+pub fn rebuild(mut d: Dashboard, collapsed: Set<i32>, hide_kernel: bool) {
+    let query = d.query.lower()
+    let numeric = true
+    for b in std.bytes.of_str(query) { if b < '0' || b > '9' { numeric = false } }
+    let indices = Vec.with_capacity<u64>(d.processes.len())
+    for i in 0..d.processes.len() {
+        let p = d.processes[i]
+        if hide_kernel && p.kernel { continue }
+        if query.is_empty()
+            || (numeric && "${p.pid}".contains(query))
+            || p.name.lower().contains(query)
+            || p.user.lower().contains(query)
+            || p.command.lower().contains(query) {
+            indices.push(i)
+        }
+    }
+    let scale = d.cpu_scale().to_f64()
+    d.rows.clear()
+    if d.tree {
+        indices.sort_by_key { i => d.processes[i].pid }
+        proc_tree_rows(mut d, indices, collapsed, scale)
+    } else {
+        proc_sort(mut indices, d.processes, d.sort, d.reverse, scale)
+        for i in indices { d.rows.push(proc_row(i, d.processes[i], scale)) }
+    }
+    d.selected = min(d.selected, sat_sub(d.rows.len(), 1))
+}

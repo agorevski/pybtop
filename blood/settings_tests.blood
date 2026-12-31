@@ -1,0 +1,58 @@
+namespace pybtop
+
+test "import python settings and round trip" {
+    let s = Settings.new()
+    s.apply("proc_sorting = \"cpu direct\"\nupdate_ms = 2\nshown_boxes = \"net proc\"\nproc_tree = True\nshow_gpu_info = \"Off\"")
+    assert s.d.sort == .Cpu
+    assert s.d.interval == MIN_MS
+    assert !s.d.panels[0] && !s.d.panels[1] && s.d.panels[2] && s.d.panels[3]
+    let other = Settings.new()
+    other.apply(s.serialize())
+    assert other.d.tree && !other.d.show_gpu
+    assert s.serialize() == other.serialize()
+}
+
+test "cli rejects bad presets and clamps the interval" {
+    assert parse_args(["-p", "10"]) is .Bad(_)
+    assert parse_args(["-p"]) is .Bad(_)
+    assert parse_args(["-u"]) is .Bad(_)
+    let .Run(cli) = parse_args(["-u", "-1", "-p", "9", "-lc"]) else {
+        std.test.fail_msg("expected options")
+        return
+    }
+    assert (cli.interval ?? 0) == MIN_MS
+    assert (cli.preset ?? 0) == 3
+    assert cli.low_color ?? false
+    let .Bad(message) = parse_args(["--a\"\u{1b}"]) else {
+        std.test.fail_msg("expected a refusal")
+        return
+    }
+    assert message == "Unknown option \"--a\\\"\\u{1b}\". Try --help."
+    let .Print(text) = parse_args(["--help"]) else {
+        std.test.fail_msg("expected help")
+        return
+    }
+    assert text.starts_with("pybtop-blood — native Linux resource monitor\nUsage: pybtop-blood [options]\n  -u, --update MS ")
+    assert text.ends_with("Show this help\n\nPress ? for shortcuts, / for live process filtering, q to quit.")
+}
+
+test "blood.conf wins over btop.conf and options win over both" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/me")
+        std.sys.Fs.make_dir_all("/home/me/.config/pybtop")?
+        std.sys.write_text("/home/me/.config/pybtop/btop.conf", "update_ms = 700\n")?
+        assert Settings.load(Cli {}).d.interval == 700
+        let s = Settings.new()
+        s.d.interval = 900
+        s.iface = "eth0"
+        save_settings(s.serialize())?
+        assert Settings.load(Cli {}).serialize() == s.serialize()
+        assert std.sys.Fs.list("/home/me/.config/pybtop")?.len() == 2
+        let given = Settings.load(Cli { interval: .Some(300), preset: .Some(1) })
+        assert given.d.interval == 300 && given.d.cpu_bottom && !given.d.panels[1]
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/xdg")
+        save_settings("io_mode = True\n")?
+        assert Settings.load(Cli {}).d.io_mode
+        assert std.sys.Fs.read_text("/xdg/pybtop/blood.conf")? == "io_mode = True\n"
+    }
+}

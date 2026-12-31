@@ -1,0 +1,52 @@
+namespace pybtop
+
+test "cpu deltas ignore guest and keep hotplugged cores separate" {
+    let times = std.BTreeMap.new<u64, CpuTime>()
+    let first = System {}
+    system_cpu_usage(mut times, "cpu 10 0 0 10 0\ncpu10 5 0 0 5\ncpu1 5 0 0 5", mut first)
+    assert first.cores == [0.0, 0.0]
+    let next = System {}
+    system_cpu_usage(mut times, "cpu 15 0 0 12 3 0 0 0 4\ncpu10 10 0 0 5\ncpu2 80 0 0 30", mut next)
+    assert next.cpu == 50.0
+    assert next.cores == [0.0, 100.0]
+}
+
+test "memory uses available and only reclaimable arc" {
+    let s = System {}
+    system_memory(
+        "MemTotal: 20 kB\nMemFree: 1 kB\nMemAvailable: 5 kB\nCached: 3 kB\nSReclaimable: 2 kB\nSwapTotal: 4 kB\nSwapFree: 1 kB",
+        "size 4 4096\nc_min 4 1024",
+        mut s,
+    )
+    assert s.mem_available == 8192
+    assert s.mem_used == 12288
+    assert s.mem_cached == 9216
+    assert s.swap_used == 3072
+}
+
+test "mounts filter remote types and decode before display" {
+    let line = r"51 30 8:2 / /my\040disk\011 rw shared:1 - ext4 /dev/sda2 rw"
+    let .Some(m) = local_mount(line) else { fail NotFound {} }
+    assert std.bytes.eq(m.id, "8:2")
+    assert std.bytes.eq(m.path, "/my disk\t")
+    assert std.bytes.eq(m.source, "/dev/sda2")
+    assert printable(m.path, false) == "/my disk?"
+    for kind in ["nfs", "cifs", "fuse.sshfs", "autofs", "tmpfs"] {
+        assert local_mount(line.replace("ext4", kind)).is_none()
+    }
+    assert block_io("17 1 20 2 14 3 12 4 0 6 7") == .Some(BlockIo { read: 10240, written: 6144, busy_ms: 6 })
+}
+
+priv fn sample_net(dev: str, mut old: Map<str, (u64, u64)>) -> Vec<Network> {
+    system_networks(dev, "wlan0 00000000", Map.new(), mut old, 0.5)
+}
+
+test "network rates follow interface not position and reset" {
+    let old: Map<str, (u64, u64)> = Map.new()
+    let first = sample_net("eth0: 40 0 0 0 0 0 0 0 10\nwlan0: 10 0 0 0 0 0 0 0 20", mut old)
+    assert first[0].name == "wlan0"
+    assert first[0].down_bps == 0
+    let next = sample_net("wlan0: 30 0 0 0 0 0 0 0 25\neth0: 2 0 0 0 0 0 0 0 3", mut old)
+    assert next[0].down_bps == 40 && next[0].up_bps == 10
+    assert next[1].down_bps == 0 && next[1].up_bps == 0
+}

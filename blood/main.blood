@@ -1,0 +1,379 @@
+/// pybtop-blood: the sampler threads, the terminal loop and process entry.
+///
+/// Three workers sample on request and push results to one channel, then wake the terminal wait.
+/// Input, resizes, results and termination signals all arrive through that single wait.
+namespace pybtop
+
+priv enum Message {
+    System { sample: Box<System> }
+    Processes { list: Vec<Process> }
+    Gpus { list: Vec<Gpu> }
+}
+
+@derive(Copy)
+priv enum Request { Sample, Release }
+
+priv const MS: u64 = 1_000_000
+priv const SECOND: u64 = 1_000_000_000
+
+priv struct Timings {
+    start: u64
+    first: Option<u64> = .None
+    system: Option<u64> = .None
+    processes: Option<u64> = .None
+    frames: u64 = 0
+    elapsed: u64 = 0
+}
+
+priv struct RunError { message: str }
+
+/// Asks for one more sample. A slow sampler holds at most one queued request, never a backlog.
+priv fn ask(requests: std.sync.Channel<Request>, what: Request) -> bool {
+    requests.try_send(what) is .Ok(_)
+}
+
+priv fn deliver(results: std.sync.Channel<Message>, waker: terminal.Waker, move m: Message) -> bool needs { terminal.TermWakeSys } {
+    let sent = results.send(move m) is .Ok(_)
+    let _ = waker.wake()
+    sent
+}
+
+priv fn local_clock() -> str needs { Sys } {
+    let tm: [u64; 8] = [0; 8]
+    let now: [i64; 1] = [Sys.time(0)]
+    if Sys.localtime_r(now, mut tm) == 0 { return "" }
+    "${two(word_u32(tm, 8).to_u64())}:${two(word_u32(tm, 4).to_u64())}:${two(word_u32(tm, 0).to_u64())}"
+}
+
+priv fn key_of(code: u32, mods: u8) -> Option<Input> {
+    if (mods & terminal.MOD_CTRL) != 0 {
+        return match code {
+            'c' => .Some(.Interrupt),
+            'u' => .Some(.Press(.ClearLine)),
+            _ => .None,
+        }
+    }
+    let key: Key = if code == terminal.KEY_ENTER { .Enter }
+        else if code == terminal.KEY_ESCAPE { .Esc }
+        else if code == terminal.KEY_UP { .Up }
+        else if code == terminal.KEY_DOWN { .Down }
+        else if code == terminal.KEY_LEFT { .Left }
+        else if code == terminal.KEY_RIGHT { .Right }
+        else if code == terminal.KEY_PAGE_UP { .PageUp }
+        else if code == terminal.KEY_PAGE_DOWN { .PageDown }
+        else if code == terminal.KEY_HOME { .Home }
+        else if code == terminal.KEY_END { .End }
+        else if code == terminal.KEY_BACKSPACE { .Backspace }
+        else if code == terminal.KEY_DELETE { .Delete }
+        else if code == terminal.KEY_F1 { .F1 }
+        else if code == terminal.KEY_F1 + 1 { .F2 }
+        else if code >= 32 && std.text.Char.check(code) is .Some(_) && !(code >= 0xe000 && code <= 0xf8ff) { .Char(code) }
+        else { .Other }
+    .Some(.Press(key))
+}
+
+/// The app-level meaning of a decoded terminal event; `None` for reports the app ignores.
+pub fn input_of(ev: terminal.Event, raw: [u8]) -> Option<Input> {
+    match ev {
+        .Key { code, mods, kind, .. } => if kind == terminal.KEY_RELEASE { .None } else { key_of(code, mods) },
+        .Paste(span) => .Some(.Paste(std.text.from_utf8_lossy(raw[span.off.to_u64()..span.off.to_u64() + span.len.to_u64()]))),
+        .Mouse { kind, button, col, row, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP { .Some(.WheelUp) }
+            else if kind == terminal.MOUSE_SCROLL_DOWN { .Some(.WheelDown) }
+            else if kind == terminal.MOUSE_PRESS && button == 0 { .Some(.Click { x: col.to_u64(), y: row.to_u64() }) }
+            else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// Keeps the grid and encoder at the terminal's size; a resize always repaints every cell.
+priv fn fit(mut ui: Ui, mut enc: terminal.Encoder, size: terminal.Winsize) {
+    if size.ws_col > 0 && size.ws_row > 0 {
+        terminal.resize(mut ui.g, size.ws_col.to_u64(), size.ws_row.to_u64())
+    }
+    terminal.redraw(mut ui.g, mut enc)
+}
+
+priv fn run(mut app: App, mut times: Timings, session: Session) needs {
+    Sys, Nvml, std.sys.Stdio, std.os.Libc, std.os.FdAtSys, std.os.ExitCleanup, std.sys.Env, std.sys.Fs, std.sys.Signals,
+    terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, std.tasks.Tasks,
+} fails { RunError } {
+    // Block the signals before any worker exists, so every thread leaves them to the watcher.
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup]) catch {
+        std.sys.IoError { .. } => { fail RunError { message: "cannot watch for termination signals" } }
+    }
+    defer { std.sys.Signals.close(move watcher) ?? () }
+    let stop_fd: i32 = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1 }
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    if !wake.is_open() { fail RunError { message: "cannot open the wake channel" } }
+    let waker = wake.waker()
+    let results = std.sync.Channel.new<Message>(128)
+    defer std.sync.Channel.release(move results)
+    let ask_system = std.sync.Channel.new<Request>(1)
+    defer std.sync.Channel.release(move ask_system)
+    let ask_processes = std.sync.Channel.new<Request>(1)
+    defer std.sync.Channel.release(move ask_processes)
+    let ask_gpus = std.sync.Channel.new<Request>(1)
+    defer std.sync.Channel.release(move ask_gpus)
+
+    scope {
+        let system = fork {
+            let sampler = SystemSampler {}
+            while (try ask_system.recv()).ok() is .Some(_) {
+                if !deliver(results, waker, .System(Box.new(sampler.sample()))) { break }
+            }
+        }
+        let processes = fork {
+            let sampler = ProcessSampler {}
+            while (try ask_processes.recv()).ok() is .Some(_) {
+                if !deliver(results, waker, .Processes(sampler.sample())) { break }
+            }
+        }
+        let gpus = fork {
+            let sampler = GpuSampler {}
+            while (try ask_gpus.recv()).ok() is .Some(what) {
+                if what is .Release {
+                    sampler.release()
+                } else if !deliver(results, waker, .Gpus(sampler.sample())) {
+                    break
+                }
+            }
+            sampler.release()
+        }
+
+        let host = terminal.Host.open_options(terminal.HostOptions { kitty: false, probes: false })
+        let failure = ""
+        if host.is_tty() && host.status() == 0 {
+            let requests = Requests { system: ask_system, processes: ask_processes, gpus: ask_gpus }
+            failure = try {
+                event_loop(mut app, mut times, mut host, wake, stop_fd, results, requests)?
+                ""
+            } catch { RunError { message } => message.clone() }
+        }
+        let status = host.close()
+        if failure.is_empty() && status != 0 {
+            failure = "terminal error: ${std.os.Errno.message(std.os.Errno { code: status })}"
+        }
+        let code = if failure.is_empty() { finish(mut app, times, session) } else { complain(failure) }
+        // A sampler can be deep in a driver or a stalled mount. Leave now, as the Rust port does,
+        // instead of waiting for it to return.
+        Sys.exit_now(code.to_i32())
+
+        std.sync.Channel.close(results)
+        std.sync.Channel.close(ask_system)
+        std.sync.Channel.close(ask_processes)
+        std.sync.Channel.close(ask_gpus)
+        system.join_ok()
+        processes.join_ok()
+        gpus.join_ok()
+    }
+}
+
+/// What `main` decided before the terminal opened.
+priv struct Session {
+    cli: Cli
+    /// The saved GPU preference `--no-gpu` overrides for one run.
+    configured_gpu: bool
+    original: str
+}
+
+/// Prints timings and saves changed preferences once the terminal is restored.
+priv fn finish(mut app: App, times: Timings, session: Session) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    if session.cli.debug {
+        let mean = times.elapsed / max(times.frames, 1)
+        std.sys.Stdio.eprintln(
+            "First frame ${stage_text(times.first)}, system ${stage_text(times.system)}, processes ${stage_text(times.processes)}, ${times.frames} frames, mean draw ${duration_text(mean)}"
+        )
+    }
+    if app.settings.serialize() != session.original {
+        if session.cli.no_gpu && !app.settings.d.show_gpu { app.settings.d.show_gpu = session.configured_gpu }
+        let saved = try save_settings(app.settings.serialize())
+        if saved is .Err(e) { return complain("cannot save settings: ${e.path}") }
+    }
+    0
+}
+
+@derive(Copy)
+priv struct Requests {
+    system: view std.sync.Channel<Request>
+    processes: view std.sync.Channel<Request>
+    gpus: view std.sync.Channel<Request>
+}
+
+priv fn event_loop(
+    mut app: App, mut times: Timings, mut host: terminal.Host, wake: terminal.WakeChannel, stop_fd: i32,
+    results: std.sync.Channel<Message>, requests: Requests,
+) needs {
+    Sys, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys,
+} fails { RunError } {
+    let size = host.size()
+    let ui = Ui.new(size.ws_col.to_u64(), size.ws_row.to_u64())
+    let enc = terminal.new_encoder(false)
+    let frame = std.bytes.Bytes.with_capacity(16384)
+    let keys = terminal.input_stream()
+    let rx = std.bytes.Bytes.with_capacity(256)
+    let chunk: [u8; 4096] = [0; 4096]
+    // The first frame must paint blanks too: the terminal starts unknown.
+    terminal.redraw(mut ui.g, mut enc)
+
+    let dirty = true
+    let next_clock = times.start
+    let last_tick: Option<u64> = .None
+    let was_system = false
+    let was_processes = false
+    let was_gpus = false
+    let gpu_loaded = false
+    while !app.quit {
+        let now = std.perf.now_ns()
+        if app.settings.d.panels[0] && now >= next_clock {
+            app.settings.d.clock = local_clock()
+            next_clock = now + SECOND
+            dirty = true
+        }
+        if app.expires is .Some(at) && at <= now {
+            app.settings.d.status = ""
+            app.expires = .None
+            dirty = true
+        }
+        let interval = app.settings.d.interval * MS
+        let due = if last_tick is .Some(last) { now >= last + interval } else { true }
+        let live = !app.settings.d.paused
+        let want_processes = live && app.settings.d.panels[3]
+        let show_gpus = app.settings.d.show_gpu && app.settings.d.panels[0]
+        let want_gpus = live && show_gpus
+        if live && (due || !was_system) {
+            let _ = ask(requests.system, .Sample)
+            last_tick = .Some(now)
+        }
+        if want_processes && (due || !was_processes) { let _ = ask(requests.processes, .Sample) }
+        if want_gpus && (due || !gpu_loaded || !was_gpus) {
+            if ask(requests.gpus, .Sample) { gpu_loaded = true }
+        } else if gpu_loaded && !show_gpus {
+            // Pausing keeps the driver loaded; hiding releases it on the worker thread, retried
+            // while a previous request is still queued.
+            if ask(requests.gpus, .Release) { gpu_loaded = false }
+        }
+        was_system = live
+        was_processes = want_processes
+        was_gpus = want_gpus
+
+        if dirty {
+            let began = std.perf.now_ns()
+            ui.draw(mut app.settings.d)
+            ui.overlay(mut app)
+            frame.clear()
+            let _ = terminal.diff(mut ui.g, mut enc, mut frame)
+            if !frame.is_empty() && !host.write(frame.view_of()) {
+                fail RunError { message: "cannot write to the terminal" }
+            }
+            let done = std.perf.now_ns()
+            times.frames += 1
+            times.elapsed += done - began
+            if times.first is .None { times.first = .Some(done - times.start) }
+            dirty = false
+        }
+
+        let deadline = now + 100 * MS
+        if live && last_tick is .Some(last) { deadline = min(deadline, last + interval) }
+        if app.expires is .Some(at) { deadline = min(deadline, at) }
+        deadline = keys.wait_deadline(deadline)
+        let ready = wake.wait_host(mut host, stop_fd, sat_sub(deadline, std.perf.now_ns()).to_i64())
+        if ready < 0 { fail RunError { message: "cannot wait for input: ${std.os.Errno.message(std.os.Errno { code: -ready })}" } }
+        if (ready & terminal.WAIT_EXTRA) != 0 { return }
+        if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+            fit(mut ui, mut enc, host.size())
+            dirty = true
+        }
+        if (ready & terminal.WAIT_INPUT) != 0 {
+            terminal.compact_input(mut keys, mut rx)
+            let n = host.read(std.perf.now_ns(), mut chunk)
+            if n < 0 { fail RunError { message: "terminal input closed" } }
+            rx.push_bytes(chunk[0..n.to_u64()])
+        }
+        let report = (ready & terminal.WAIT_INPUT) != 0 && host.last_read_was_report()
+        while !app.quit {
+            let at = std.perf.now_ns()
+            let ev = if report { terminal.decode_host_report(mut keys, rx.view_of(), at) } else { terminal.decode(mut keys, rx.view_of(), at) }
+            if ev is .None { break }
+            if ev is .Resize { .. } {
+                fit(mut ui, mut enc, host.size())
+                dirty = true
+            } else if input_of(ev, rx.view_of()) is .Some(input) {
+                if app.input(move input) { dirty = true }
+            }
+        }
+        // Coalesce simultaneous samples without starving the next draw.
+        for _ in 0..64u64 {
+            let got = results.try_recv()
+            let .Ok(message) = move got else { break }
+            if app.settings.d.paused { continue }
+            let at = std.perf.now_ns() - times.start
+            match move message {
+                .System(sample) => {
+                    app.on_system(Box.into_inner(move sample))
+                    if times.system is .None { times.system = .Some(at) }
+                }
+                .Processes(list) => {
+                    app.on_processes(move list)
+                    if times.processes is .None { times.processes = .Some(at) }
+                }
+                .Gpus(list) => {
+                    if !(app.settings.d.show_gpu && app.settings.d.panels[0]) { continue }
+                    app.on_gpus(move list)
+                }
+            }
+            dirty = true
+        }
+    }
+}
+
+/// `1.234567ms`, `450.1µs`: the units Rust's `Duration` prints.
+pub fn duration_text(ns: u64) -> str {
+    let s = ""
+    if ns >= SECOND {
+        s.push_f64_trimmed(ns.to_f64() / 1e9, 6)
+        s.push("s")
+    } else if ns >= MS {
+        s.push_f64_trimmed(ns.to_f64() / 1e6, 6)
+        s.push("ms")
+    } else {
+        s.push_f64_trimmed(ns.to_f64() / 1e3, 3)
+        s.push("µs")
+    }
+    s
+}
+
+priv fn stage_text(at: Option<u64>) -> str {
+    if at is .Some(ns) { duration_text(ns) } else { "none" }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("pybtop-blood: $message")
+    1
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let start = std.perf.now_ns()
+    let cli = match parse_args(std.os.args()) {
+        .Run(cli) => cli,
+        .Print(text) => { return if (try std.sys.Stdio.write_out("$text\n")) is .Ok(_) { 0 } else { 1 } }
+        .Bad(message) => { return complain(message) }
+    }
+    provide {
+        std.Unsafe, Sys, Nvml, std.os.Libc, std.os.FdAtSys, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeSys,
+        terminal.TermWakeCtlSys, std.sys.SystemProcess, std.sys.Signals.Live, std.tasks.PoolTasks,
+    } {
+        if Sys.isatty(0) == 0 || Sys.isatty(1) == 0 {
+            return complain("an interactive terminal is required (try --help)")
+        }
+        let app = App.new(Settings.load(cli))
+        let configured_gpu = app.settings.d.show_gpu
+        if cli.no_gpu { app.settings.d.show_gpu = false }
+        let session = Session { cli, configured_gpu, original: app.settings.serialize() }
+        let times = Timings { start }
+        try { run(mut app, mut times, session)? } catch { RunError { message } => { return complain(message) } }
+        0
+    }
+}

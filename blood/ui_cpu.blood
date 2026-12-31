@@ -1,0 +1,262 @@
+/// The CPU panel: header controls, history graphs, the core and GPU meter box.
+namespace pybtop
+
+/// Keeps at least a third of the panel for the history graphs: trades ten-dot core graphs for
+/// five-dot ones, then compact percentages. Answers the box and its core column count.
+priv fn cpu_meter_box(a: Rect, cores: u64, gpus: u64, temps: bool) -> (Rect, u64) {
+    let rows = max(sat_sub(a.h, gpus + 5), 1)
+    let limit = a.w - a.w / 3
+    let t: u64 = if temps { 1 } else { 0 }
+    let compact = 8 + 6 * t
+    let columns = max(min(div_ceil(cores + 1, rows), limit / compact), 1)
+    let share = sat_sub(limit, 1) / columns
+    let wide = 21 + 12 * t
+    let medium = 15 + 6 * t
+    let w = if wide <= share {
+        (wide - 1) * columns + 1
+    } else if medium <= share {
+        (medium - 1) * columns + 1
+    } else {
+        compact * columns + 1
+    }
+    if gpus > 0 { w = max(w, 40) }
+    let h = min(div_ceil(cores, columns) + 4 + gpus, sat_sub(a.h, 2))
+    let y = a.y + div_ceil(a.h, 2) - div_ceil(h, 2)
+    (rect(sat_sub(a.right(), w + 1), y, w, h), columns)
+}
+
+/// The marketing name without its clock and `CPU` suffixes.
+priv fn cpu_short_name(name: str) -> view str {
+    if name.is_empty() { return "CPU" }
+    let end = name.find(" @ ") ?? name.len()
+    while end >= 4 && name[0..end].ends_with(" CPU") { end -= 4 }
+    name[0..end]
+}
+
+/// The charge in a battery label such as `BAT 85% ...`.
+priv fn cpu_battery_charge(label: str) -> Option<u64> {
+    let bytes: [u8] = label
+    let at: u64 = 0
+    let .Some(field) = nth_field(bytes, mut at, 1) else { return .None }
+    if field[field.len() - 1] != '%' { return .None }
+    if parse_num(field[0..field.len() - 1]) is .Some(n) && n <= 65535 { .Some(n) } else { .None }
+}
+
+pub fn Ui.cpu(mut ui: Ui, a: Rect, d: Dashboard) {
+    let p = ui.p
+    let inside = ui.panel(a, if d.cpu_bottom { "" } else { "cpu" }, '1', p.cpu)
+    if d.cpu_bottom {
+        let title = cols(row(a, a.h - 1), 2, 6)
+        ui.badge(title, "¹cpu", '1', p.cpu, true)
+        ui.text(cols(title, 1, 1), "¹", bold(p.hot))
+        ui.text(cols(title, 2, 3), "cpu", bold(p.title))
+    }
+    ui.cpu_header(a, d)
+    let gpus = min(if d.show_gpu { d.gpus.len() } else { 0 }, sat_sub(a.h, 7))
+    let (meter, columns) = cpu_meter_box(a, d.system.cores.len(), gpus, d.system.temp_c.is_some())
+    ui.cpu_meters(meter, d, columns, gpus)
+
+    let chart = cols(inside, 0, sat_sub(inside.w, meter.w))
+    let upper = take_top(mut chart, div_ceil(sat_sub(chart.h, if gpus > 0 { 1 } else { 0 }), 2))
+    ui.graph(upper, d.history.cpu, 100, .Cpu, false)
+    if gpus == 0 {
+        ui.graph(chart, d.history.cpu, 100, .Cpu, true)
+    } else {
+        let mid = take_top(mut chart, 1)
+        ui.text(rect(a.x, mid.y, 1, 1), "├", ink(p.cpu))
+        ui.repeat(mid, '─', p.divider)
+        if mid.y > meter.y && mid.y + 1 < meter.bottom() {
+            ui.text(rect(meter.x, mid.y, 1, 1), "┤", ink(p.cpu))
+        }
+        let label = "total─▲▼─gpu-totals"
+        ui.text(cols(mid, sat_sub(mid.w, width(label)) / 2, mid.w), label, ink(p.main))
+        ui.gpu_charts(chart, d)
+    }
+    let uptime = elapsed_text(d.system.uptime)
+    // Seconds are dropped once days are shown.
+    let shown = if uptime.len() > 8 { uptime.len() - 3 } else { uptime.len() }
+    ui.text(cols(row(inside, sat_sub(inside.h, 1)), 1, sat_sub(chart.w, 1)), "up ${uptime[0..shown]}", ink(p.graph_text))
+}
+
+priv fn Ui.cpu_header(mut ui: Ui, a: Rect, d: Dashboard) {
+    let p = ui.p
+    let bottom = d.cpu_bottom
+    let bar = row(a, if bottom { a.h - 1 } else { 0 })
+    ui.badge(cols(bar, 10, 6), "menu", 'm', p.cpu, bottom)
+    let preset = if d.preset is .Some(n) { "preset $n" } else { "preset *" }
+    ui.badge(cols(bar, 16, 15), preset, 'p', p.cpu, bottom)
+    let open = if bottom { "┘" } else { "┐" }
+    let shut = if bottom { "└" } else { "┌" }
+    let update = "${d.interval}ms"
+    let controls = right(bar, width(update) + 8)
+    ui.text(controls, open, ink(p.cpu))
+    ui.button(cols(controls, 1, 2), "- ", .Interval(false), p.hot)
+    ui.text(cols(controls, 3, width(update)), update, ink(p.title))
+    ui.button(right(controls, 5), " +", .Interval(true), p.hot)
+    ui.text(right(controls, 3), shut, ink(p.cpu))
+
+    let clock_w = width(d.clock)
+    let start = max(sat_sub(bar.w / 2, clock_w / 2), 27)
+    let end = controls.x - a.x
+    if d.system.battery is .Some(battery) {
+        let room = sat_sub(end, start + clock_w + 2)
+        let len = width(battery) + 2
+        let charge = if a.w >= 100 && room >= len + 11 { cpu_battery_charge(battery) } else { Option<u64>.None }
+        if charge.is_some() { len += 11 }
+        if room >= len {
+            let bat = cols(bar, end - len, len)
+            ui.text(bat, "┤", ink(p.cpu))
+            ui.text(cols(bat, 1, len - 2), battery, bold(p.title))
+            if charge is .Some(full) {
+                for i in 1..=10u64 {
+                    let color = if full >= i * 10 { p.color(.Cpu, (100 - i * 10).to_f64()) } else { p.dim }
+                    ui.text(cols(bat, len - 12 + i, 1), "■", ink(color))
+                }
+            }
+            ui.text(right(bat, 1), "├", ink(p.cpu))
+        }
+    }
+    if clock_w > 0 && start + clock_w + 2 <= end {
+        let clock = cols(bar, start, clock_w + 2)
+        ui.text(clock, open, ink(p.cpu))
+        ui.text(cols(clock, 1, clock_w), d.clock, bold(p.title))
+        ui.text(right(clock, 1), shut, ink(p.cpu))
+    }
+}
+
+priv fn Ui.gpu_charts(mut ui: Ui, area: Rect, d: Dashboard) {
+    let p = ui.p
+    let chart = area
+    let n = min(d.gpus.len(), div_ceil(chart.w, 2))
+    for i in 0..n {
+        let name: view str = d.gpus[i].name
+        let count = n - i
+        let w = div_ceil(chart.w + 1 - count, count)
+        let col = cols(chart, 0, w)
+        if d.history.gpus.get_view(i) is .Some(values) { ui.graph(col, values, 100, .Cpu, true) }
+        let label = if n == 1 && !name.is_empty() && width(name) + 2 <= w {
+            name.to_owned()
+        } else if !name.is_empty() && width(name) + 9 <= w {
+            "GPU $i $name"
+        } else if w > 5 {
+            "GPU $i"
+        } else {
+            "$i"
+        }
+        let line = row(col, sat_sub(col.h, 1) / 2)
+        ui.text(cols(line, if w > 5 { 1 } else { 0 }, max(sat_sub(w, 2), 1)), label, ink(p.main))
+        if count > 1 {
+            for y in 0..chart.h { ui.text(cols(row(chart, y), w, 1), "│", ink(p.divider)) }
+            chart = cols(chart, w + 1, chart.w)
+        }
+    }
+}
+
+priv fn Ui.cpu_meters(mut ui: Ui, a: Rect, d: Dashboard, columns: u64, gpus: u64) {
+    let p = ui.p
+    let body = ui.panel(a, "", '1', p.divider)
+    let title = cols(a, 2, sat_sub(a.w, 3))
+    if d.system.freq_mhz > 0 {
+        let hz = "${fixed(d.system.freq_mhz.to_f64() / 1000.0, 1)} GHz"
+        let freq = right(title, width(hz) + 2)
+        ui.text(freq, "┐", ink(p.divider))
+        ui.text(cols(freq, 1, sat_sub(freq.w, 2)), hz, bold(p.title))
+        ui.text(right(freq, 1), "┌", ink(p.divider))
+        title.w -= freq.w
+    }
+    let name = cpu_short_name(d.system.cpu_name)
+    let len = min(width(name), sat_sub(title.w, 2))
+    ui.text(title, "┐", ink(p.divider))
+    ui.text(cols(title, 1, len), name, bold(p.title))
+    ui.text(cols(title, len + 1, 1), "┌", ink(p.divider))
+
+    let total = take_top(mut body, 1)
+    if d.system.temp_c is .Some(temp) {
+        ui.text(right(total, 6), "${pad_left(fixed(temp, 0), 4)}°C", ink(p.main))
+        total.w = sat_sub(total.w, 6)
+        if total.w >= 24 {
+            let graph = right(total, 5)
+            ui.text(graph, "⣀⣀⣀⣀⣀", ink(p.dim))
+            ui.graph(graph, d.history.temp, 100, .Temp, false)
+            total.w -= 6
+        }
+    }
+    let cpu = d.system.cpu
+    ui.text(total, "CPU ", bold(p.main))
+    ui.meter(cols(total, 4, sat_sub(total.w, 9)), cpu, .Cpu)
+    ui.text(right(total, 5), "${pad_left(fixed(cpu, 0), 4)}%", ink(p.color(.Cpu, cpu)))
+
+    let cores = take_top(mut body, sat_sub(body.h, gpus))
+    ui.core_grid(cores, d, columns)
+    for i in 0..gpus { ui.gpu_row(row(body, i), d, i) }
+    if gpus > 0 && d.gpus.len() > gpus {
+        ui.text(cols(row(a, a.h - 1), 2, sat_sub(a.w, 4)), " +${d.gpus.len() - gpus} GPUs ", ink(p.title))
+    }
+}
+
+priv fn Ui.core_grid(mut ui: Ui, a: Rect, d: Dashboard, columns: u64) {
+    let p = ui.p
+    let count = d.system.cores.len()
+    let rows = max(min(div_ceil(count, columns), a.h), 1)
+    let full = rows == a.h
+    let pitch = (a.w + 1) / columns
+    // A grid as tall as the box leaves its last slot to the load averages.
+    let capacity = sat_sub(rows * columns, if full { 1 } else { 0 })
+    for i in 0..min(count, capacity) {
+        let value = d.system.cores[i]
+        let column = i / rows * pitch
+        let line = row(a, i % rows)
+        let cell = cols(line, column, sat_sub(pitch, 1))
+        if i + 1 == capacity && count > capacity {
+            ui.text(cell, "+${count - i} more", ink(p.dim))
+            break
+        }
+        ui.text(cell, "C$i", bold(p.main))
+        let graph_w: u64 = if cell.w >= 19 { 10 } else if cell.w >= 13 { 5 } else { 0 }
+        let x = min(4, sat_sub(cell.w, 4))
+        if graph_w > 0 {
+            let graph = cols(cell, x, graph_w)
+            ui.text(graph, "⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀", ink(p.dim))
+            if d.history.cores.get_view(i) is .Some(hist) { ui.graph(graph, hist, 100, .Cpu, false) }
+        }
+        ui.text(cols(cell, x + graph_w, 4), "${pad_left(fixed(value, 0), 3)}%", ink(p.color(.Cpu, value)))
+        if i / rows + 1 < columns { ui.text(cols(line, column + cell.w, 1), "│", ink(p.divider)) }
+    }
+    let load = right(row(a, sat_sub(a.h, 1)), if full { sat_sub(pitch, 1) } else { a.w })
+    let avg = d.system.load
+    let text = if load.w >= 30 {
+        "Load AVG:   ${fixed(avg[0], 2)}   ${fixed(avg[1], 2)}   ${fixed(avg[2], 2)}"
+    } else if load.w >= 19 {
+        "LAV: ${fixed(avg[0], 2)} ${fixed(avg[1], 2)} ${fixed(avg[2], 2)}"
+    } else {
+        "L ${fixed(avg[0], 0)} ${fixed(avg[1], 0)} ${fixed(avg[2], 0)}"
+    }
+    ui.text(load, text, ink(p.main))
+}
+
+/// Draws `s` at the right end of `a` and takes its cells off it.
+priv fn Ui.gpu_metric(mut ui: Ui, mut a: Rect, s: str, color: terminal.Color) {
+    ui.text(right(a, width(s)), s, ink(color))
+    a.w = sat_sub(a.w, width(s))
+}
+
+priv fn Ui.gpu_row(mut ui: Ui, line: Rect, d: Dashboard, i: u64) {
+    let p = ui.p
+    let label = if d.gpus.len() > 1 { "GPU$i" } else { "GPU" }
+    ui.button(line, label, .Key('5'), p.main)
+    let a = cols(line, width(label) + 1, line.w)
+    let gpu = d.gpus[i]
+    if gpu.power_w is .Some(watts) { ui.gpu_metric(mut a, " ${fixed(watts, 1)}W", p.main) }
+    if gpu.temp_c is .Some(temp) { ui.gpu_metric(mut a, " $temp°C", p.main) }
+    if gpu.mem_total > 0 {
+        let used = percent(gpu.mem_used, gpu.mem_total)
+        ui.gpu_metric(mut a, " ${short_bytes(gpu.mem_used)}/${short_bytes(gpu.mem_total)}", p.color(.Used, used))
+    }
+    if gpu.utilization is .Some(util) {
+        let value = util.to_f64()
+        ui.meter(cols(a, 0, sat_sub(a.w, 5)), value, .Cpu)
+        ui.text(right(a, 4), "${pad_left("$util", 3)}%", ink(p.color(.Cpu, value)))
+    } else {
+        ui.text(a, "N/A", ink(p.dim))
+    }
+}

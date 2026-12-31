@@ -1,0 +1,13 @@
+Package {
+    name: "pybtop"
+    version: "0.1.0"
+    entry: "pybtop.main"
+    deps: [Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {
+        symbols: [
+            "openat", "read", "close", "statx", "statvfs", "memcpy", "strlen", "getifaddrs", "freeifaddrs",
+            "getpwuid_r", "sysconf", "time", "localtime_r", "syscall", "_exit", "isatty",
+            "dlopen", "dlsym", "dlclose", "@indirect",
+        ]
+    }
+}

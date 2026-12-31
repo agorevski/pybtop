@@ -1,0 +1,524 @@
+/// CPU, memory, disk, network and battery samples from /proc and /sys.
+namespace pybtop
+
+/// The number a sysfs attribute holds, blanks around it allowed.
+priv fn sys_number(mut buf: FileBuf, path: [u8]) -> Option<u64> needs { Sys } {
+    let _ = buf.load(path, ANY_SIZE)
+    parse_num(std.bytes.trim_ascii(buf.bytes()))
+}
+
+/// A sysfs attribute without the blanks around it; empty when it cannot be read.
+priv fn sys_word(mut buf: FileBuf, path: [u8]) -> [u8] from { buf } needs { Sys } {
+    let _ = buf.load(path, ANY_SIZE)
+    std.bytes.trim_ascii(buf.bytes())
+}
+
+/// Full paths of the entries of `dir` in name order.
+priv fn sys_entries(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let found = std.sys.Fs.list(dir) ?? []
+    let out: Vec<str> = Vec.with_capacity(found.len())
+    for e in found { out.push("$dir/${e.name}") }
+    out
+}
+
+@derive(Copy)
+pub struct CpuTime {
+    total: u64
+    idle: u64
+}
+
+@derive(Copy, Eq)
+pub struct BlockIo {
+    read: u64
+    written: u64
+    busy_ms: u64
+}
+
+pub struct SystemSampler {
+    /// Keyed 0 for the machine and `id + 1` for a core, so cores stay in numeric order.
+    cpu: std.BTreeMap<u64, CpuTime> = std.BTreeMap.new<u64, CpuTime>()
+    disks: Map<str, BlockIo> = Map.new()
+    networks: Map<str, (u64, u64)> = Map.new()
+    last: Option<u64> = .None
+    buf: FileBuf = FileBuf {}
+    aux: FileBuf = FileBuf {}
+}
+
+pub fn SystemSampler.sample(mut s: SystemSampler) -> System needs { Sys, std.sys.Fs } {
+    let system = System {}
+    let _ = s.buf.load("/proc/stat", ANY_SIZE)
+    system_cpu_usage(mut s.cpu, s.buf.bytes(), mut system)
+    let _ = s.buf.load("/proc/cpuinfo", ANY_SIZE)
+    system_cpu_info(s.buf.bytes(), mut system)
+    if system.freq_mhz == 0 { system.freq_mhz = system_scaling_mhz(mut s.buf) }
+
+    let _ = s.buf.load("/proc/loadavg", ANY_SIZE)
+    let at: u64 = 0
+    for i in 0..3u64 {
+        let .Some(field) = next_field(s.buf.bytes(), mut at) else { break }
+        system.load[i] = std.num.parse_f64_bytes(field) ?? 0.0
+    }
+    let _ = s.buf.load("/proc/uptime", ANY_SIZE)
+    let up = s.buf.bytes()
+    let dot = std.bytes.find_byte(up, 0, up.len(), '.')
+    system.uptime = parse_num(up[0..dot]) ?? 0
+    system.temp_c = system_temperature(mut s.buf)
+    system.battery = system_battery(mut s.buf)
+    let _ = s.buf.load("/proc/meminfo", ANY_SIZE)
+    let _ = s.aux.load("/proc/spl/kstat/zfs/arcstats", ANY_SIZE)
+    system_memory(s.buf.bytes(), s.aux.bytes(), mut system)
+
+    let now = std.perf.now_ns()
+    let elapsed: f64 = if s.last is .Some(last) { sat_sub(now, last).to_f64() / 1e9 } else { 0.0 }
+    s.last = .Some(now)
+    let _ = s.buf.load("/proc/self/mountinfo", ANY_SIZE)
+    system.disks = system_disks(s.buf.bytes(), mut s.aux, mut s.disks, elapsed)
+    let _ = s.buf.load("/proc/net/dev", ANY_SIZE)
+    let _ = s.aux.load("/proc/net/route", ANY_SIZE)
+    system.networks = system_networks(s.buf.bytes(), s.aux.bytes(), system_addresses(), mut s.networks, elapsed)
+    system
+}
+
+pub fn system_cpu_usage(mut times: std.BTreeMap<u64, CpuTime>, stat: [u8], mut system: System) {
+    let previous = std.mem.take(mut times)
+    let at: u64 = 0
+    while at < stat.len() {
+        let start = at
+        let end = std.bytes.next_line(stat, mut at)
+        let line = stat[start..end]
+        if !line.starts_with("cpu") { break }
+        if system_cpu_time(line) is .Some(t) { times.insert(t.0, t.1) }
+    }
+    times.for_each { id, time =>
+        let percent: f64 = if previous.get_view(id) is .Some(old) {
+            let total = sat_sub(time.total, old.total)
+            let idle = sat_sub(time.idle, old.idle)
+            100.0 * sat_sub(total, idle).to_f64() / max(total, 1).to_f64()
+        } else {
+            0.0
+        }
+        if id == 0 { system.cpu = percent } else { system.cores.push(percent) }
+    }
+}
+
+priv fn system_cpu_time(line: [u8]) -> Option<(u64, CpuTime)> {
+    let at: u64 = 3
+    let id: u64 = 0
+    if line.len() > 3 && !std.bytes.is_space(line[3]) {
+        let .Some(label) = next_field(line, mut at) else { return .None }
+        let .Some(n) = parse_num(label) else { return .None }
+        if n > 0xffff_ffff { return .None }
+        id = n + 1
+    }
+    let time = CpuTime { total: 0, idle: 0 }
+    // Guest ticks are already included in user and nice.
+    for index in 0..8u64 {
+        let .Some(field) = next_field(line, mut at) else {
+            if index >= 4 { break }
+            return .None
+        }
+        let .Some(ticks) = parse_num(field) else { return .None }
+        if ticks > std.u64.MAX - time.total { return .None }
+        time.total += ticks
+        if index == 3 || index == 4 { time.idle += ticks }
+    }
+    .Some((id, time))
+}
+
+pub fn system_cpu_info(info: [u8], mut system: System) {
+    let at: u64 = 0
+    while at < info.len() {
+        let start = at
+        let end = std.bytes.next_line(info, mut at)
+        let line = info[start..end]
+        let .Some(colon) = std.bytes.find_byte_opt(line, ':') else { continue }
+        let key = std.bytes.trim_ascii(line[0..colon])
+        let value = std.bytes.trim_ascii(line[colon + 1..])
+        if std.bytes.eq(key, "cpu MHz") {
+            let mhz = std.num.parse_f64_bytes(value) ?? 0.0
+            system.freq_mhz = max(system.freq_mhz, std.f64.round(mhz).to_u64())
+        } else if system.cpu_name.is_empty()
+            && (std.bytes.eq(key, "model name") || std.bytes.eq(key, "Hardware")) {
+            system.cpu_name = printable(value, false)
+        }
+    }
+}
+
+priv fn system_scaling_mhz(mut buf: FileBuf) -> u64 needs { Sys, std.sys.Fs } {
+    let top: u64 = 0
+    for dir in sys_entries("/sys/devices/system/cpu/cpufreq") {
+        if sys_number(mut buf, "$dir/scaling_cur_freq") is .Some(khz) { top = max(top, khz) }
+    }
+    top / 1000
+}
+
+priv fn system_celsius(mut buf: FileBuf, path: [u8]) -> Option<f64> needs { Sys } {
+    if parse_int(sys_word(mut buf, path)) is .Some(n) { .Some(n.to_f64() / 1000.0) } else { .None }
+}
+
+const SENSOR_CHIPS: [str; 6] = ["coretemp", "k10temp", "zenpower", "cpu_thermal", "cpu-thermal", "acpitz"]
+
+priv fn system_temperature(mut buf: FileBuf) -> Option<f64> needs { Sys, std.sys.Fs } {
+    let chips: Vec<(u64, str)> = []
+    for dir in sys_entries("/sys/class/hwmon") {
+        let name = sys_word(mut buf, "$dir/name")
+        for rank in 0..6u64 {
+            if std.bytes.eq(name, SENSOR_CHIPS[rank]) {
+                chips.push((rank, dir.clone()))
+                break
+            }
+        }
+    }
+    // Entries arrive in name order, so a stable sort breaks rank ties by path.
+    chips.sort_by_key { c => c.0 }
+    for chip in chips {
+        // Linux's coretemp, k10temp and zenpower expose package/Tctl on temp1.
+        if system_celsius(mut buf, "${chip.1}/temp1_input") is .Some(t) { return .Some(t) }
+        for e in std.sys.Fs.list(chip.1) ?? [] {
+            if e.name.starts_with("temp") && e.name.ends_with("_input") {
+                if system_celsius(mut buf, "${chip.1}/${e.name}") is .Some(t) { return .Some(t) }
+            }
+        }
+    }
+    for dir in sys_entries("/sys/class/thermal") {
+        let kind = sys_word(mut buf, "$dir/type")
+        if std.bytes.eq(kind, "x86_pkg_temp") || std.bytes.eq(kind, "cpu-thermal")
+            || std.bytes.eq(kind, "cpu_thermal") || std.bytes.eq(kind, "acpitz") {
+            if system_celsius(mut buf, "$dir/temp") is .Some(t) { return .Some(t) }
+        }
+    }
+    .None
+}
+
+/// Percent full from one family of attributes; fills `minutes` left when still unknown.
+priv fn battery_fraction(mut buf: FileBuf, dir: str, kind: str, rate: str, mut minutes: Option<u64>) -> Option<u64>
+    needs { Sys } {
+    let .Some(now) = sys_number(mut buf, "$dir/${kind}_now") else { return .None }
+    let .Some(full) = sys_number(mut buf, "$dir/${kind}_full") else { return .None }
+    if full == 0 { return .None }
+    if minutes is .None {
+        if sys_number(mut buf, "$dir/$rate") is .Some(per_hour) && per_hour > 0 {
+            minutes = .Some(sat_mul(now, 60) / per_hour)
+        }
+    }
+    .Some(std.f64.round(100.0 * now.to_f64() / full.to_f64()).to_u64())
+}
+
+pub fn system_battery(mut buf: FileBuf) -> Option<str> needs { Sys, std.sys.Fs } {
+    let ups: Option<str> = .None
+    for dir in sys_entries("/sys/class/power_supply") {
+        let kind = sys_word(mut buf, "$dir/type")
+        let battery = std.bytes.eq(kind, "Battery")
+        if !battery && !std.bytes.eq(kind, "UPS") { continue }
+        if std.bytes.eq(sys_word(mut buf, "$dir/present"), "0") { continue }
+        let minutes: Option<u64> = .None
+        if sys_number(mut buf, "$dir/time_to_empty_now") is .Some(seconds) { minutes = .Some(seconds / 60) }
+        let level = battery_fraction(mut buf, dir, "energy", "power_now", mut minutes)
+        if level is .None { level = battery_fraction(mut buf, dir, "charge", "current_now", mut minutes) }
+        if level is .None { level = sys_number(mut buf, "$dir/capacity") }
+        let .Some(raw) = level else { continue }
+        let percent = min(raw, 100)
+        let status = sys_word(mut buf, "$dir/status")
+        let symbol = if std.bytes.eq(status, "Charging") {
+            "▲"
+        } else if std.bytes.eq(status, "Discharging") {
+            "▼"
+        } else if std.bytes.eq(status, "Full") {
+            "■"
+        } else {
+            let online = sys_number(mut buf, "$dir/AC0/online")
+            if online is .None { online = sys_number(mut buf, "$dir/AC/online") }
+            match online {
+                .Some(0) => "▼",
+                .Some(1) => if percent == 100 { "■" } else { "▲" },
+                _ => "○",
+            }
+        }
+        let label = "BAT$symbol $percent%"
+        if symbol == "▼" {
+            if minutes is .None { minutes = sys_number(mut buf, "$dir/time_to_empty") }
+            if minutes is .Some(m) && m > 0 { label.push(" ${two(m / 60)}:${two(m % 60)}") }
+        }
+        if battery { return .Some(label) }
+        if ups is .None { ups = .Some(label) }
+    }
+    ups
+}
+
+pub fn system_memory(info: [u8], arc: [u8], mut system: System) {
+    let free: u64 = 0
+    let available: Option<u64> = .None
+    let swap_free: u64 = 0
+    let at: u64 = 0
+    while at < info.len() {
+        let start = at
+        let end = std.bytes.next_line(info, mut at)
+        let line = info[start..end]
+        let .Some(colon) = std.bytes.find_byte_opt(line, ':') else { continue }
+        let key = line[0..colon]
+        let from = colon + 1
+        let .Some(field) = next_field(line, mut from) else { continue }
+        let .Some(kib) = parse_num(field) else { continue }
+        let bytes = sat_mul(kib, 1024)
+        if std.bytes.eq(key, "MemTotal") {
+            system.mem_total = bytes
+        } else if std.bytes.eq(key, "MemFree") {
+            free = bytes
+        } else if std.bytes.eq(key, "MemAvailable") {
+            available = .Some(bytes)
+        } else if std.bytes.eq(key, "Cached") || std.bytes.eq(key, "SReclaimable") {
+            system.mem_cached = sat_add(system.mem_cached, bytes)
+        } else if std.bytes.eq(key, "SwapTotal") {
+            system.swap_total = bytes
+        } else if std.bytes.eq(key, "SwapFree") {
+            swap_free = bytes
+        }
+    }
+    system.mem_free = free
+    system.mem_available = available ?? free
+    if arc_value(arc, "size") is .Some(size) && arc_value(arc, "c_min") is .Some(least) {
+        system.mem_cached = sat_add(system.mem_cached, size)
+        system.mem_available = sat_add(system.mem_available, sat_sub(size, least))
+    }
+    system.mem_used = sat_sub(system.mem_total, system.mem_available)
+    system.swap_used = sat_sub(system.swap_total, swap_free)
+}
+
+/// The `data` column of the ZFS kstat row called `key`.
+priv fn arc_value(arc: [u8], key: str) -> Option<u64> {
+    let at: u64 = 0
+    while at < arc.len() {
+        let start = at
+        let end = std.bytes.next_line(arc, mut at)
+        let line = arc[start..end]
+        let from: u64 = 0
+        let .Some(name) = next_field(line, mut from) else { continue }
+        if !std.bytes.eq(name, key) { continue }
+        let .Some(field) = nth_field(line, mut from, 1) else { continue }
+        if parse_num(field) is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+
+/// Bytes per second for two counters; zeros without a baseline or after either was reset.
+priv fn system_rates(now: (u64, u64), old: Option<(u64, u64)>, elapsed: f64) -> (u64, u64) {
+    let .Some(before) = old else { return (0, 0) }
+    if elapsed <= 0.0 || now.0 < before.0 || now.1 < before.1 { return (0, 0) }
+    (((now.0 - before.0).to_f64() / elapsed).to_u64(), ((now.1 - before.1).to_f64() / elapsed).to_u64())
+}
+
+pub struct Mount {
+    /// `major:minor`.
+    id: [u8]
+    path: Vec<u8>
+    source: [u8]
+}
+
+const DISK_KINDS: [str; 16] = [
+    "ext2", "ext3", "ext4", "btrfs", "xfs", "vfat", "exfat", "ntfs", "ntfs3", "f2fs", "jfs", "reiserfs",
+    "bcachefs", "iso9660", "udf", "hfsplus",
+]
+
+pub fn local_mount(line: [u8]) -> Option<Mount> from { line } {
+    let dash = std.bytes.find(line, 0, line.len(), " - ")
+    if dash == line.len() { return .None }
+    let mount = line[0..dash]
+    let device = line[dash + 3..]
+    let at: u64 = 0
+    let .Some(id) = nth_field(mount, mut at, 2) else { return .None }
+    let .Some(path) = nth_field(mount, mut at, 1) else { return .None }
+    at = 0
+    let .Some(kind) = next_field(device, mut at) else { return .None }
+    let .Some(source) = next_field(device, mut at) else { return .None }
+    // Filter before statvfs: probing a stalled remote mount can block indefinitely.
+    let local = if std.bytes.eq(kind, "zfs") {
+        true
+    } else if std.bytes.eq(kind, "overlay") {
+        std.bytes.eq(path, "/")
+    } else {
+        source.starts_with("/dev/") && DISK_KINDS.any({ k => std.bytes.eq(kind, k) })
+    }
+    if !local { return .None }
+    .Some(Mount { id, path: mount_unescape(path), source })
+}
+
+/// Undoes the octal escapes the kernel writes for blanks and backslashes.
+priv fn mount_unescape(path: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(path.len())
+    let i: u64 = 0
+    while i < path.len() {
+        let plain: u8 = if path[i] != '\\' || path.len() - i < 4 {
+            0
+        } else {
+            match std.bytes.load_u24_be(path, i + 1) {
+                0x303430 => ' ',
+                0x303131 => '\t',
+                0x303132 => '\n',
+                0x313334 => '\\',
+                _ => 0,
+            }
+        }
+        out.push(if plain == 0 { path[i] } else { plain })
+        i += if plain == 0 { 1 } else { 4 }
+    }
+    out
+}
+
+/// Total and used bytes of the filesystem at `path`.
+priv fn disk_space(path: [u8]) -> Option<(u64, u64)> needs { Sys } {
+    let name = std.bytes.Bytes.with_capacity(path.len() + 1)
+    name.push_bytes(path)
+    name.push_byte(0)
+    let stats: [u64; 16] = [0; 16]
+    if Sys.statvfs(name.view_of(), mut stats) != 0 { return .None }
+    let size = stats[1]
+    let blocks = stats[2]
+    let total = sat_mul(blocks, size)
+    if total == 0 { return .None }
+    .Some((total, sat_mul(sat_sub(blocks, stats[3]), size)))
+}
+
+pub fn block_io(stat: [u8]) -> Option<BlockIo> {
+    let at: u64 = 0
+    // Linux block counters use 512-byte sectors, even on 4 KiB devices.
+    let .Some(read) = parse_num(nth_field(stat, mut at, 2) ?? "") else { return .None }
+    let .Some(written) = parse_num(nth_field(stat, mut at, 3) ?? "") else { return .None }
+    let .Some(busy_ms) = parse_num(nth_field(stat, mut at, 2) ?? "") else { return .None }
+    .Some(BlockIo { read: sat_mul(read, 512), written: sat_mul(written, 512), busy_ms })
+}
+
+priv fn disk_io(mut buf: FileBuf, mount: Mount) -> Option<BlockIo> needs { Sys } {
+    let path = std.bytes.Bytes.with_capacity(64)
+    path.push_str("/sys/dev/block/")
+    path.push_bytes(mount.id)
+    path.push_str("/stat")
+    let _ = buf.load(path.view_of(), ANY_SIZE)
+    if block_io(buf.bytes()) is .Some(io) { return .Some(io) }
+    // Btrfs subvolumes can have anonymous device numbers in mountinfo.
+    if !mount.source.starts_with("/dev/") { return .None }
+    let name = mount.source[5..]
+    if std.bytes.find_byte_opt(name, '/').is_some() { return .None }
+    path.clear()
+    path.push_str("/sys/class/block/")
+    path.push_bytes(name)
+    path.push_str("/stat")
+    let _ = buf.load(path.view_of(), ANY_SIZE)
+    block_io(buf.bytes())
+}
+
+priv fn system_disks(mounts: [u8], mut buf: FileBuf, mut counters: Map<str, BlockIo>, elapsed: f64) -> Vec<Disk>
+    needs { Sys } {
+    let previous = std.mem.take(mut counters)
+    let seen: Map<str, bool> = Map.new()
+    let result: Vec<Disk> = []
+    let at: u64 = 0
+    while at < mounts.len() {
+        let start = at
+        let end = std.bytes.next_line(mounts, mut at)
+        let .Some(mount) = local_mount(mounts[start..end]) else { continue }
+        if seen.contains_bytes(mount.source) { continue }
+        let .Some(space) = disk_space(mount.path) else { continue }
+        let source = std.text.from_utf8_lossy(mount.source)
+        let disk = Disk { mount: printable(mount.path, false), total: space.0, used: space.1 }
+        if disk_io(mut buf, mount) is .Some(io) {
+            let old = previous.lookup_bytes(mount.source)
+            let before: Option<(u64, u64)> = if old is .Some(o) { .Some((o.read, o.written)) } else { .None }
+            let rate = system_rates((io.read, io.written), before, elapsed)
+            disk.read_bps = rate.0
+            disk.write_bps = rate.1
+            disk.busy = .Some(if old is .Some(o) && elapsed > 0.0 {
+                let ms = sat_sub(io.busy_ms, o.busy_ms)
+                min(std.f64.round(ms.to_f64() / (elapsed * 10.0)).to_u64(), 100)
+            } else {
+                0
+            })
+            counters.insert(source.clone(), io)
+        }
+        seen.insert(move source, true)
+        result.push(move disk)
+    }
+    result.sort_by_key { d => d.mount != "/" }
+    result
+}
+
+/// One address per interface, an IPv4 one when it has any.
+priv fn system_addresses() -> Map<str, std.sys.IpAddr> needs { Sys } {
+    let ips: Map<str, std.sys.IpAddr> = Map.new()
+    let head: u64 = 0
+    // getifaddrs owns the linked list and its addresses until freeifaddrs.
+    if Sys.getifaddrs(mut head) != 0 { return ips }
+    let next = head
+    while next != 0 {
+        let entry: [u8; 32] = [0; 32]
+        let _ = Sys.peek(mut entry, next, std.ffi.CSize.from_u64(32))
+        next = std.bytes.load_u64_le(entry, 0)
+        let label = std.bytes.load_u64_le(entry, 8)
+        let addr = std.bytes.load_u64_le(entry, 24)
+        if addr == 0 || label == 0 { continue }
+        let raw: [u8; 24] = [0; 24]
+        let _ = Sys.peek(mut raw, addr, std.ffi.CSize.from_u64(2))
+        let ip: std.sys.IpAddr = match std.bytes.load_u16_le(raw, 0) {
+            2 => {
+                let _ = Sys.peek(mut raw, addr, std.ffi.CSize.from_u64(8))
+                .V4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(raw, 4)))
+            },
+            10 => {
+                let _ = Sys.peek(mut raw, addr, std.ffi.CSize.from_u64(24))
+                .V6(std.sys.Ipv6Addr { hi: std.bytes.load_u64_be(raw, 8), lo: std.bytes.load_u64_be(raw, 16) })
+            },
+            _ => continue,
+        }
+        let name = std.text.from_utf8_lossy(c_text(label))
+        let replace = match ips.get_view(name) {
+            .Some(held) => held is .V6(_) && ip is .V4(_),
+            .None => true,
+        }
+        if replace { ips.insert(move name, ip) }
+    }
+    Sys.freeifaddrs(head)
+    ips
+}
+
+/// The default route sorts first and loopback last.
+priv fn network_rank(name: str, default: [u8]) -> u64 {
+    (if std.bytes.eq(name, default) { 0 } else { 2 }) + (if name == "lo" { 1 } else { 0 })
+}
+
+pub fn system_networks(dev: [u8], routes: [u8], ips: Map<str, std.sys.IpAddr>, mut counters: Map<str, (u64, u64)>,
+    elapsed: f64) -> Vec<Network> {
+    let default: [u8] = ""
+    let at: u64 = 0
+    while at < routes.len() {
+        let start = at
+        let end = std.bytes.next_line(routes, mut at)
+        let line = routes[start..end]
+        let from: u64 = 0
+        let .Some(name) = next_field(line, mut from) else { continue }
+        if std.bytes.eq(next_field(line, mut from) ?? "", "00000000") {
+            default = name
+            break
+        }
+    }
+    let previous = std.mem.take(mut counters)
+    let result: Vec<Network> = []
+    at = 0
+    while at < dev.len() {
+        let start = at
+        let end = std.bytes.next_line(dev, mut at)
+        let line = dev[start..end]
+        let .Some(colon) = std.bytes.rfind_byte(line, ':') else { continue }
+        let name = std.text.from_utf8_lossy(std.bytes.trim_ascii(line[0..colon]))
+        let from = colon + 1
+        let .Some(rx) = parse_num(next_field(line, mut from) ?? "") else { continue }
+        let .Some(tx) = parse_num(nth_field(line, mut from, 7) ?? "") else { continue }
+        let rate = system_rates((rx, tx), previous.lookup(name), elapsed)
+        let ip = if ips.get_view(name) is .Some(a) { a.text() } else { "" }
+        result.push(Network { name: printable(name, false), ip, rx, tx, down_bps: rate.0, up_bps: rate.1 })
+        counters.insert(move name, (rx, tx))
+    }
+    result.sort_by { a, b =>
+        let order = network_rank(a.name, default).cmp(network_rank(b.name, default))
+        if order is .Equal { a.name.cmp(b.name) } else { order }
+    }
+    result
+}

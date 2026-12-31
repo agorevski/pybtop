@@ -1,0 +1,91 @@
+/// The C calls the samplers need that `std.sys` does not cover, and one reusable file buffer.
+namespace pybtop
+
+/// Struct results come back in caller-owned `u64` words, which keeps them aligned; see `word_u32`.
+/// Offsets are those of 64-bit Linux glibc.
+pub shareable extern service Sys {
+    fn openat(dirfd: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 = "openat"
+    fn read(fd: i32, mut out: [u8]) -> i64 = "read"
+    fn close(fd: i32) -> i32 = "close"
+    fn statx(dirfd: i32, @ptr path: [u8], flags: i32, mask: u32, @ptr mut out: [u64]) -> i32 = "statx"
+    fn statvfs(@ptr path: [u8], @ptr mut out: [u64]) -> i32 = "statvfs"
+    /// Copies foreign memory at address `src` into `dst`; `n` is in bytes.
+    fn peek(@ptr mut dst: [u8], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn strlen(p: u64) -> std.ffi.CSize = "strlen"
+    fn getifaddrs(mut head: u64) -> i32 = "getifaddrs"
+    fn freeifaddrs(head: u64) = "freeifaddrs"
+    fn getpwuid_r(uid: u32, @ptr mut record: [u64], @ptr mut text: [u8], len: std.ffi.CSize, mut result: u64) -> i32 = "getpwuid_r"
+    fn sysconf(key: i32) -> i64 = "sysconf"
+    fn time(out: u64) -> i64 = "time"
+    fn localtime_r(@ptr clock: [i64], @ptr mut out: [u64]) -> u64 = "localtime_r"
+    fn pidfd(nr: i64, ...pid: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn pidfd_signal(nr: i64, ...fd: i64, signal: i64, info: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn isatty(fd: i32) -> i32 = "isatty"
+    fn exit_now(code: i32) = "_exit"
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlclose(lib: u64) -> i32 = "dlclose"
+}
+
+/// NVML entry points, called through addresses `Sys.dlsym` returned. `fp` is never 0 at a call.
+pub shareable extern service Nvml {
+    @indirect fn lifecycle(fp: u64) -> i32
+    @indirect fn count(fp: u64, mut out: u32) -> i32
+    @indirect fn handle(fp: u64, index: u32, mut device: u64) -> i32
+    @indirect fn name(fp: u64, device: u64, @ptr mut out: [u8], len: u32) -> i32
+    @indirect fn words(fp: u64, device: u64, @ptr mut out: [u64]) -> i32
+    @indirect fn metric(fp: u64, device: u64, mut out: u32) -> i32
+    @indirect fn temperature(fp: u64, device: u64, sensor: u32, mut out: u32) -> i32
+}
+
+/// The little-endian `u32` at byte offset `at` (a multiple of 4) of `words`.
+pub fn word_u32(words: [u64], at: u64) -> u32 {
+    (words[at / 8] >> ((at % 8) * 8)).to_u32()
+}
+
+pub fn c_text(address: u64) -> Vec<u8> needs { Sys } {
+    if address == 0 { return [] }
+    let n = Sys.strlen(address).to_u64()
+    let out = Vec.filled(n, 0u8)
+    if n > 0 { let _ = Sys.peek(mut out.view_of_mut(), address, std.ffi.CSize.from_u64(n)) }
+    out
+}
+
+/// A buffer that keeps its storage from one file to the next.
+pub struct FileBuf {
+    data: Vec<u8> = []
+    len: u64 = 0
+    path: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn FileBuf.bytes(f: FileBuf) -> [u8] { f.data.view_of()[0..f.len] }
+
+/// Reads at most `limit` bytes of `path`. A failure leaves the buffer empty and answers false.
+pub fn FileBuf.load(mut f: FileBuf, path: [u8], limit: u64) -> bool needs { Sys } {
+    f.len = 0
+    f.path.clear()
+    f.path.push_bytes(path)
+    f.path.push_byte(0)
+    let fd = Sys.openat(-100, f.path.view_of(), 0x80000, 0)
+    if fd < 0 { return false }
+    let ok = true
+    while f.len < limit {
+        if f.data.len() - f.len < 1024 {
+            let want = std.num.max<u64>(4096, f.data.len() * 2)
+            f.data.resize_u8(want, 0)
+        }
+        let end = std.num.min<u64>(f.data.len(), limit)
+        let n = Sys.read(fd, mut f.data.slice_mut(f.len, end))
+        if n < 0 {
+            f.len = 0
+            ok = false
+            break
+        }
+        if n == 0 { break }
+        f.len += n.to_u64()
+    }
+    let _ = Sys.close(fd)
+    ok
+}
+
+pub const ANY_SIZE: u64 = 0x7fff_ffff

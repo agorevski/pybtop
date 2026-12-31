@@ -1,0 +1,38 @@
+namespace pybtop
+
+priv fn decoded(raw: [u8]) -> Vec<Input> {
+    let keys = terminal.input_stream()
+    let out: Vec<Input> = []
+    while true {
+        // Far past any escape deadline, so a lone ESC is the Esc key.
+        let ev = terminal.decode(mut keys, raw, std.u64.MAX / 2)
+        if ev is .None { break }
+        if input_of(ev, raw) is .Some(input) { out.push(move input) }
+    }
+    out
+}
+
+test "terminal bytes become app input" {
+    let keys = decoded("q\u{1b}[A\u{1b}[6~\u{3}\u{15}é")
+    assert keys.len() == 6
+    assert keys[0] is .Press(.Char(c)) && c == 'q'
+    assert keys[1] is .Press(.Up)
+    assert keys[2] is .Press(.PageDown)
+    assert keys[3] is .Interrupt
+    assert keys[4] is .Press(.ClearLine)
+    assert keys[5] is .Press(.Char(c)) && c == 'é'
+}
+
+test "clicks, wheel and paste decode; motion and releases are ignored" {
+    let got = decoded("\u{1b}[<0;11;6M\u{1b}[<0;11;6m\u{1b}[<35;12;6M\u{1b}[<64;1;1M\u{1b}[200~a q\u{1b}[201~")
+    assert got.len() == 3
+    assert got[0] is .Click { x, y } && x == 10 && y == 5
+    assert got[1] is .WheelUp
+    assert got[2] is .Paste(text) && text == "a q"
+}
+
+test "durations use the units Rust prints" {
+    assert duration_text(1_500_000) == "1.5ms"
+    assert duration_text(450_100) == "450.1µs"
+    assert duration_text(2_000_000_000) == "2s"
+}
