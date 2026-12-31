@@ -1,4 +1,4 @@
-/// Samples every process from /proc, and orders, filters and folds the samples into table rows.
+/// Samples every process from /proc (or through `macos.blood`), and orders, filters and folds the samples into table rows.
 namespace pybtop
 
 @derive(Copy)
@@ -27,7 +27,8 @@ pub struct ProcessSampler {
 /// `passwd` belongs to the caller: getpwuid_r leaves pointers into it in `record`.
 priv fn proc_user_name(uid: u32, mut passwd: Vec<u8>) -> str needs { Sys } {
     if passwd.len() < PROC_PASSWD_BUFFER { passwd.resize_u8(PROC_PASSWD_BUFFER, 0) }
-    let record: [u64; 6] = [0; 6]
+    // struct passwd is 48 bytes on Linux and 72 on macOS; pw_name comes first in both.
+    let record: [u64; 9] = [0; 9]
     let found: u64 = 0
     let size = std.ffi.CSize.from_u64(PROC_PASSWD_BUFFER)
     let code = Sys.getpwuid_r(uid, mut record, mut passwd.view_of_mut(), size, mut found)
@@ -65,8 +66,13 @@ priv fn proc_i32(field: Option<[u8]>) -> Option<i32> {
     if n >= -2147483648 && n <= 2147483647 { .Some(n.to_i32()) } else { .None }
 }
 
-/// The start time (field 22) of the process now holding `pid`.
+/// The start time of the process now holding `pid`, as `Process.start` counts it.
 pub fn start_ticks(pid: i32) -> Option<u64> needs { Sys } {
+    if std.os.target() is .MacOs { mac_start(pid) } else { proc_start(pid) }
+}
+
+/// Field 22 of /proc/PID/stat.
+priv fn proc_start(pid: i32) -> Option<u64> needs { Sys } {
     let f = FileBuf {}
     if !f.load("/proc/$pid/stat", ANY_SIZE) { return .None }
     let .Some(parts) = proc_stat_parts(f.bytes()) else { return .None }
@@ -140,8 +146,35 @@ priv fn proc_entry_pid(name: [u8]) -> Option<i32> {
     proc_i32(.Some(name[0..end]))
 }
 
-/// Every process in the kernel's own /proc order, which breaks ties between equal sort keys.
+/// The name of `uid`, looked up once per sample.
+priv fn proc_user(uid: u32, mut users: Map<u32, str>, mut passwd: Vec<u8>) -> str needs { Sys } {
+    if users.get_view(uid) is .Some(name) { return name.to_owned() }
+    let name = proc_user_name(uid, mut passwd)
+    users.insert(uid, name.clone())
+    name
+}
+
+/// Completes `p` with its usage since the last sample, and remembers it for the next one.
+priv fn proc_record(mut s: ProcessSampler, move p: Process, ticks: u64, capacity: f64, uptime: f64, hz: f64) -> Process {
+    let id = p.id()
+    let before = s.previous.get_cloned(id)
+    if before is .Some(past) {
+        proc_update_usage(mut p, ticks, .Some(past.ticks), capacity, uptime, hz)
+        p.cpu_history = past.history
+    } else {
+        proc_update_usage(mut p, ticks, .None, capacity, uptime, hz)
+    }
+    p.cpu_history.push(p.cpu)
+    s.spare.insert(id, ProcPast { ticks, history: p.cpu_history })
+    p
+}
+
+/// Every process in the kernel's own order, which breaks ties between equal sort keys.
 pub fn ProcessSampler.sample(mut s: ProcessSampler) -> Vec<Process> needs { Sys, std.os.FdAtSys } {
+    if std.os.target() is .MacOs { mac_processes(mut s) } else { proc_linux(mut s) }
+}
+
+priv fn proc_linux(mut s: ProcessSampler) -> Vec<Process> needs { Sys, std.os.FdAtSys } {
     // O_DIRECTORY | O_CLOEXEC
     let dir = Sys.openat(-100, b"/proc\0", 0x90000, 0)
     if dir < 0 { return [] }
@@ -186,14 +219,7 @@ pub fn ProcessSampler.sample(mut s: ProcessSampler) -> Vec<Process> needs { Sys,
             let meta: [u64; 32] = [0; 32]
             // AT_SYMLINK_NOFOLLOW, STATX_UID; stx_uid is at byte 20.
             if Sys.statx(dir, s.path.view_of(), 0x100, 0x8, mut meta) != 0 { continue }
-            let uid = word_u32(meta, 20)
-            if users.get_view(uid) is .Some(name) {
-                p.user = name.to_owned()
-            } else {
-                let name = proc_user_name(uid, mut s.passwd)
-                p.user = name.clone()
-                users.insert(uid, move name)
-            }
+            p.user = proc_user(word_u32(meta, 20), mut users, mut s.passwd)
 
             if !p.kernel {
                 s.path.truncate(stem)
@@ -205,17 +231,7 @@ pub fn ProcessSampler.sample(mut s: ProcessSampler) -> Vec<Process> needs { Sys,
                 }
             }
 
-            let id = p.id()
-            let before = s.previous.get_cloned(id)
-            if before is .Some(past) {
-                proc_update_usage(mut p, ticks, .Some(past.ticks), capacity, uptime, hz)
-                p.cpu_history = past.history
-            } else {
-                proc_update_usage(mut p, ticks, .None, capacity, uptime, hz)
-            }
-            p.cpu_history.push(p.cpu)
-            s.spare.insert(id, ProcPast { ticks, history: p.cpu_history })
-            processes.push(move p)
+            processes.push(proc_record(mut s, move p, ticks, capacity, uptime, hz))
         }
     }
     let _ = Sys.close(dir)

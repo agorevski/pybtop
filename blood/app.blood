@@ -626,6 +626,10 @@ priv fn app_change_interval(mut d: Dashboard, increase: bool) {
 
 /// Signals the process instance `id`, or answers why not.
 priv fn app_send(id: ProcId, signal: i32) -> Option<std.os.Errno> needs { Sys } {
+    if std.os.target() is .MacOs { mac_send(id, signal) } else { app_send_linux(id, signal) }
+}
+
+priv fn app_send_linux(id: ProcId, signal: i32) -> Option<std.os.Errno> needs { Sys } {
     // Pin the task before checking start time. Never fall back to a potentially recycled PID.
     try {
         let fd = Sys.pidfd(434, id.pid.to_i64(), 0)?

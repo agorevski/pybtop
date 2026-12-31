@@ -7,7 +7,11 @@ Package {
         symbols: [
             "openat", "read", "close", "statx", "statvfs", "memcpy", "strlen", "getifaddrs", "freeifaddrs",
             "getpwuid_r", "sysconf", "time", "localtime_r", "syscall", "_exit", "isatty",
-            "dlopen", "dlsym", "dlclose", "@indirect",
+            "dlopen", "dlsym", "dlclose", "@indirect", "getpid",
+            // Only macos.blood calls these.
+            "kill", "gettimeofday", "getloadavg", "sysctl", "sysctlbyname", "mach_host_self", "mach_task_self",
+            "mach_timebase_info", "host_processor_info", "host_statistics64", "vm_deallocate", "getfsstat",
+            "if_indextoname", "proc_listallpids", "proc_pidinfo", "proc_pidpath",
         ]
     }
 }

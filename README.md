@@ -10,7 +10,7 @@ It uses only the Python standard library (plus `ctypes` for NVIDIA NVML).
 
 Prefer a native executable? The [Rust port](rust/) runs independently of Python on Linux and macOS. Build once with
 `cargo build --release --locked --manifest-path rust/Cargo.toml`, then run `./rust/target/release/pybtop-rs`.
-The [Blood fork](blood/) draws the same screens on x86-64 Linux; build it with
+The [Blood fork](blood/) draws the same screens on x86-64 Linux and Apple silicon Macs; build it with
 `cd blood && blood build -o pybtop-blood`.
 
 See [docs/REVERSE_ENGINEERING.md](docs/REVERSE_ENGINEERING.md) for how the behaviour was derived,

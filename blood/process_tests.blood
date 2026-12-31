@@ -29,11 +29,7 @@ test "cpu history keeps the latest five braille cells in display order" {
 
 test "sampler matches live start ticks and resets a reused pid" {
     provide { std.Unsafe, Sys, std.os.FdAtSys } {
-        let f = FileBuf {}
-        assert f.load("/proc/self/stat", ANY_SIZE)
-        let at: u64 = 0
-        let .Some(field) = next_field(f.bytes(), mut at) else { assert false; return }
-        let .Some(pid) = proc_i32(.Some(field)) else { assert false; return }
+        let pid = Sys.getpid()
         let .Some(start) = start_ticks(pid) else { assert false; return }
         let sampler = ProcessSampler {}
         let history = CpuHistory {}

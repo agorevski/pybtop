@@ -2,12 +2,13 @@
 
 A [Blood](https://github.com/anomalyco/blood) fork of the [Rust port](../rust/), with the same
 panels, keys, mouse targets and options. It draws the same frames; see [Differences](#differences).
-Linux x86-64 with glibc, and a UTF-8 terminal of at least 80 columns by 24 rows.
+Linux x86-64 with glibc or macOS 15+ on Apple silicon, and a UTF-8 terminal of at least 80 columns by
+24 rows.
 
 ## Build and run
 
-Needs Blood v0.0.28 and Clang 16 or newer. The first build fetches Blood's `terminal` package,
-pinned in `package.lock`.
+Needs Blood v0.0.28 and Clang 16 or newer (on macOS, the Xcode Command Line Tools). The first build
+fetches Blood's `terminal` package, pinned in `package.lock`.
 
 ```sh
 cd blood
@@ -17,7 +18,7 @@ blood build -o pybtop-blood
 ./pybtop-blood --help
 ```
 
-The default build needs an AVX2 CPU; use `BLOOD_CPU=generic blood build -o pybtop-blood` for others.
+On x86-64 the default build needs an AVX2 CPU; use `BLOOD_CPU=generic blood build -o pybtop-blood` for others.
 
 See the [Rust README](../rust/README.md#controls) for the controls. Settings are read from
 `$XDG_CONFIG_HOME/pybtop/blood.conf`, or from `btop.conf` on first use, and changes are saved on
@@ -99,4 +100,6 @@ With GPU monitoring on, NVIDIA's library accounts for most of the memory in both
 - A resized or overdrawn double-width character is blanked, where Rust can leave half of it behind.
 - Lowercasing for sorting and filtering maps one character to one, so `İ` and a final `Σ` differ.
 - An error reading or writing the terminal is reported in Blood's own words.
+- On macOS, as in the Rust port, disk activity, temperatures, battery and GPU readings are not
+  collected, and other users' processes show no CPU, memory or thread figures unless run as root.
 - Blood is pre-alpha software; expect to change this code when upgrading the compiler.

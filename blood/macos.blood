@@ -1,0 +1,367 @@
+/// macOS samples from public libSystem calls: sysctl, Mach host statistics, libproc and getfsstat.
+/// Struct offsets are those of 64-bit macOS. Disk activity, temperatures and battery state need IOKit
+/// and are not collected; the panels hide readings that are absent.
+namespace pybtop
+
+/// Process start and CPU times are in microseconds.
+priv const MAC_HZ: u64 = 1_000_000
+priv const MAC_PATH_MAX: u64 = 4096
+priv const MAC_COMMAND_LIMIT: u64 = 65536
+/// sizeof(struct statfs).
+priv const MAC_STATFS: u64 = 2168
+
+const MAC_DISK_KINDS: [str; 9] = ["apfs", "hfs", "msdos", "exfat", "ntfs", "ufs", "zfs", "cd9660", "udf"]
+
+/// The text before the first NUL of a fixed-size C field.
+priv fn mac_field(raw: [u8]) -> [u8] from { raw } {
+    raw[0..std.bytes.find_byte_opt(raw, 0) ?? raw.len()]
+}
+
+/// Reads a whole sysctl table into `buf`, which only ever grows, and answers its length; 0 on failure.
+priv fn mac_table(mib: [i32], mut buf: Vec<u8>) -> u64 needs { Sys } {
+    let len: u64 = 0
+    if Sys.sysctl_size(mib, mib.len().to_u32(), 0, mut len, 0, 0) != 0 { return 0 }
+    // Tables can grow between the two calls; leave headroom.
+    let want = sat_add(len, len / 8 + 512)
+    if buf.len() < want { buf.resize_u8(want, 0) }
+    len = buf.len()
+    if Sys.sysctl(mib, mib.len().to_u32(), mut buf.view_of_mut(), mut len, 0, 0) != 0 { return 0 }
+    min(len, buf.len())
+}
+
+/// A 64-bit sysctl value, 0 when the kernel has none.
+priv fn mac_number(name: std.ffi.CStr) -> u64 needs { Sys } {
+    let out: [u8; 8] = [0; 8]
+    let len: u64 = 8
+    if Sys.sysctlbyname(name, mut out, mut len, 0, 0) != 0 || len != 8 { return 0 }
+    std.bytes.load_u64_le(out, 0)
+}
+
+/// Microseconds in the `struct timeval` at the start of `raw`.
+priv fn mac_micros(raw: [u8]) -> u64 {
+    sat_add(sat_mul(std.bytes.load_u64_le(raw, 0), MAC_HZ), std.bytes.load_u32_le(raw, 8).to_u64())
+}
+
+/// Microseconds since the Unix epoch.
+priv fn mac_now() -> u64 needs { Sys } {
+    let raw: [u8; 16] = [0; 16]
+    if Sys.gettimeofday(mut raw, 0) != 0 { return 0 }
+    mac_micros(raw)
+}
+
+priv fn mac_uptime() -> u64 needs { Sys } {
+    let raw: [u8; 16] = [0; 16]
+    let len: u64 = 16
+    if Sys.sysctlbyname(c"kern.boottime", mut raw, mut len, 0, 0) != 0 || len != 16 { return 0 }
+    sat_sub(mac_now(), mac_micros(raw)) / MAC_HZ
+}
+
+priv fn mac_page_size() -> u64 needs { Sys } { proc_sysconf(29, 16384) } // _SC_PAGESIZE
+
+pub fn mac_system(mut s: SystemSampler) -> System needs { Sys } {
+    let system = System {}
+    // Each mach_host_self call takes another reference on the port; one is enough.
+    if s.host == 0 { s.host = Sys.mach_host_self() }
+    mac_cpu(s.host, mut s.cpu, mut system)
+    let name: [u8; 256] = [0; 256]
+    let len: u64 = 256
+    if Sys.sysctlbyname(c"machdep.cpu.brand_string", mut name, mut len, 0, 0) == 0 {
+        system.cpu_name = printable(std.bytes.trim_ascii(mac_field(name)), false)
+    }
+    // Intel Macs report a nominal frequency; Apple silicon has none here.
+    system.freq_mhz = mac_number(c"hw.cpufrequency") / 1_000_000
+    let load: [f64; 3] = [0.0; 3]
+    if Sys.getloadavg(mut load, 3) == 3 { system.load = load }
+    system.uptime = mac_uptime()
+    mac_memory(s.host, mut system)
+    system.disks = mac_disks()
+
+    let now = std.perf.now_ns()
+    let elapsed: f64 = if s.last is .Some(last) { sat_sub(now, last).to_f64() / 1e9 } else { 0.0 }
+    s.last = .Some(now)
+    let counts = mac_net_counts()
+    let default = mac_default_interface()
+    system.networks = network_list(counts, std.bytes.of_str(default), system_addresses(), mut s.networks, elapsed)
+    system
+}
+
+priv fn mac_cpu(host: u32, mut times: std.BTreeMap<u64, CpuTime>, mut system: System) needs { Sys } {
+    let count: u32 = 0
+    let info: u64 = 0
+    let len: u32 = 0
+    // PROCESSOR_CPU_LOAD_INFO: user, system, idle and nice ticks for each core.
+    if Sys.host_processor_info(host, 2, mut count, mut info, mut len) != 0 || info == 0 { return }
+    let size = len.to_u64() * 4
+    let raw = Vec.filled(size, 0u8)
+    if size > 0 { let _ = Sys.peek(mut raw.view_of_mut(), info, std.ffi.CSize.from_u64(size)) }
+    // The kernel allocated the array in this address space.
+    let _ = Sys.vm_deallocate(Sys.mach_task_self(), info, size)
+
+    let previous = std.mem.take(mut times)
+    let all = CpuTime { total: 0, idle: 0 }
+    for core in 0..min(count.to_u64(), size / 16) {
+        let time = CpuTime { total: 0, idle: std.bytes.load_u32_le(raw, core * 16 + 8).to_u64() }
+        for state in 0..4u64 { time.total += std.bytes.load_u32_le(raw, core * 16 + state * 4).to_u64() }
+        all.total += time.total
+        all.idle += time.idle
+        times.insert(core + 1, time)
+    }
+    if all.total > 0 { times.insert(0, all) }
+    cpu_percentages(previous, times, mut system)
+}
+
+priv fn mac_memory(host: u32, mut system: System) needs { Sys } {
+    system.mem_total = mac_number(c"hw.memsize")
+    // vm_statistics64; fields the kernel does not fill stay zero.
+    let vm: [u64; 52] = [0; 52]
+    let count: u32 = 104
+    // HOST_VM_INFO64
+    if Sys.host_statistics64(host, 4, mut vm, mut count) == 0 {
+        let page = mac_page_size()
+        let free = word_u32(vm, 0).to_u64()
+        let wired = word_u32(vm, 12).to_u64()
+        let purgeable = word_u32(vm, 88).to_u64()
+        let speculative = word_u32(vm, 92).to_u64()
+        let compressed = word_u32(vm, 128).to_u64()
+        let external = word_u32(vm, 136).to_u64()
+        let internal = word_u32(vm, 140).to_u64()
+        // Activity Monitor's figure: app memory, wired and compressed.
+        system.mem_used = min(sat_mul(sat_sub(internal, purgeable) + wired + compressed, page), system.mem_total)
+        system.mem_cached = sat_mul(external + purgeable, page)
+        system.mem_free = sat_mul(sat_sub(free, speculative), page)
+        system.mem_available = system.mem_total - system.mem_used
+    }
+    let swap: [u8; 32] = [0; 32]
+    let len: u64 = 32
+    if Sys.sysctlbyname(c"vm.swapusage", mut swap, mut len, 0, 0) == 0 && len == 32 {
+        system.swap_total = std.bytes.load_u64_le(swap, 0)
+        system.swap_used = min(std.bytes.load_u64_le(swap, 16), system.swap_total)
+    }
+}
+
+/// The disk in one `struct statfs`; `None` for remote, pseudo and hidden support volumes.
+pub fn mac_disk(fs: [u8]) -> Option<Disk> {
+    let size = std.bytes.load_u32_le(fs, 0).to_u64()
+    let blocks = std.bytes.load_u64_le(fs, 8)
+    let free = std.bytes.load_u64_le(fs, 16)
+    let flags = std.bytes.load_u32_le(fs, 64)
+    let kind = mac_field(fs[72..88])
+    let path = mac_field(fs[88..1112])
+    let local = (flags & 0x1000) != 0
+    let hidden = (flags & 0x10_0000) != 0 && !std.bytes.eq(path, "/") // MNT_DONTBROWSE
+    if !local || hidden || !MAC_DISK_KINDS.any({ k => std.bytes.eq(kind, k) }) { return .None }
+    let total = sat_mul(blocks, size)
+    if total == 0 { return .None }
+    .Some(Disk { mount: printable(path, false), total, used: sat_mul(sat_sub(blocks, free), size) })
+}
+
+priv fn mac_disks() -> Vec<Disk> needs { Sys } {
+    let out: Vec<Disk> = []
+    // MNT_NOWAIT answers from cached figures, so a stalled network mount cannot block sampling.
+    let count = Sys.getfsstat_count(0, 0, 2)
+    if count <= 0 { return out }
+    let raw = Vec.filled((count.to_u64() + 8) * MAC_STATFS, 0u8)
+    let size = raw.len().to_i32()
+    let filled = Sys.getfsstat(mut raw.view_of_mut(), size, 2)
+    if filled <= 0 { return out }
+    for i in 0..min(filled.to_u64(), raw.len() / MAC_STATFS) {
+        if mac_disk(raw.view_of()[i * MAC_STATFS..(i + 1) * MAC_STATFS]) is .Some(disk) { out.push(move disk) }
+    }
+    out.sort_by_key { d => d.mount != "/" }
+    out
+}
+
+/// The routing message at `at`, moving past it; `None` at the end or at a truncated record.
+pub fn mac_message(table: [u8], mut at: u64) -> Option<[u8]> from { table } {
+    if table.len() - at < 4 { return .None }
+    let len = std.bytes.load_u16_le(table, at).to_u64()
+    if len < 4 || len > table.len() - at { return .None }
+    let start = at
+    at += len
+    .Some(table[start..at])
+}
+
+priv fn mac_interface(index: u32) -> str needs { Sys } {
+    let name: [u8; 16] = [0; 16]
+    if Sys.if_indextoname(index, mut name) == 0 { return "" }
+    std.text.from_utf8_lossy(mac_field(name))
+}
+
+priv fn mac_net_counts() -> Vec<NetCount> needs { Sys } {
+    let out: Vec<NetCount> = []
+    let buf: Vec<u8> = []
+    // CTL_NET, PF_ROUTE, 0, any family, NET_RT_IFLIST2, all interfaces
+    let mib: [i32; 6] = [4, 17, 0, 0, 6, 0]
+    let n = mac_table(mib, mut buf)
+    let table = buf.view_of()[0..n]
+    let at: u64 = 0
+    while mac_message(table, mut at) is .Some(m) {
+        // struct if_msghdr2, RTM_IFINFO2
+        if m.len() < 160 || m[3] != 18 { continue }
+        let name = mac_interface(std.bytes.load_u16_le(m, 12).to_u32())
+        if name.is_empty() { continue }
+        out.push(NetCount { name: move name, rx: std.bytes.load_u64_le(m, 96), tx: std.bytes.load_u64_le(m, 104) })
+    }
+    out
+}
+
+/// Whether a `struct rt_msghdr` record is a live route to 0.0.0.0.
+pub fn mac_is_default(m: [u8]) -> bool {
+    if m.len() < 96 { return false }
+    // RTF_UP and RTA_DST
+    if (std.bytes.load_u32_le(m, 8) & 1) == 0 || (std.bytes.load_u32_le(m, 12) & 1) == 0 { return false }
+    // The destination comes first. The kernel may shorten an all-zero sockaddr: missing bytes are zero.
+    let addr = m[92..]
+    let len = min(min(addr[0].to_u64(), 8), addr.len())
+    for i in 4..8u64 {
+        if i < len && addr[i] != 0 { return false }
+    }
+    true
+}
+
+priv fn mac_default_interface() -> str needs { Sys } {
+    let buf: Vec<u8> = []
+    // CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_GATEWAY
+    let mib: [i32; 6] = [4, 17, 0, 2, 2, 2]
+    let n = mac_table(mib, mut buf)
+    let table = buf.view_of()[0..n]
+    let at: u64 = 0
+    while mac_message(table, mut at) is .Some(m) {
+        if mac_is_default(m) { return mac_interface(std.bytes.load_u16_le(m, 4).to_u32()) }
+    }
+    ""
+}
+
+/// Fills `out` with one libproc record; a partial one does not count.
+priv fn mac_pid_info(pid: i32, flavor: i32, mut out: [u8]) -> bool needs { Sys } {
+    let size = out.len().to_i32()
+    Sys.proc_pidinfo(pid, flavor, 0, mut out, size) == size
+}
+
+/// The start time of the process now holding `pid`, in microseconds since the epoch. Unlike an offset
+/// from boot, it does not move when the clock is adjusted.
+pub fn mac_start(pid: i32) -> Option<u64> needs { Sys } {
+    if pid < 0 { return .None }
+    let bsd: [u8; 136] = [0; 136]
+    if !mac_pid_info(pid, 3, mut bsd) { return .None }
+    .Some(mac_started(bsd))
+}
+
+priv fn mac_started(bsd: [u8]) -> u64 {
+    sat_add(sat_mul(std.bytes.load_u64_le(bsd, 120), MAC_HZ), std.bytes.load_u64_le(bsd, 128))
+}
+
+/// The arguments in a KERN_PROCARGS2 record: argc, the executable's path, padding, argv, then the
+/// environment, which must never be shown.
+pub fn mac_arguments(record: [u8]) -> str {
+    if record.len() < 4 { return "" }
+    let argc = std.bytes.load_u32_le(record, 0).to_u64()
+    let at: u64 = 4
+    while at < record.len() && record[at] != 0 { at += 1 }
+    while at < record.len() && record[at] == 0 { at += 1 }
+    let start = at
+    let end = at
+    for _ in 0..argc {
+        while at < record.len() && record[at] != 0 { at += 1 }
+        end = at
+        if at >= record.len() || at - start >= MAC_COMMAND_LIMIT { break }
+        at += 1
+    }
+    end = min(end, start + MAC_COMMAND_LIMIT)
+    while end > start && record[end - 1] == 0 { end -= 1 }
+    printable(record[start..end], true)
+}
+
+/// Other users' arguments are private, so theirs fall back to the executable's path.
+priv fn mac_command(pid: i32, mut buf: Vec<u8>) -> str needs { Sys } {
+    let mib: [i32; 3] = [1, 49, pid] // CTL_KERN, KERN_PROCARGS2
+    let n = mac_table(mib, mut buf)
+    let command = mac_arguments(buf.view_of()[0..n])
+    if !command.is_empty() { return command }
+    if buf.len() < MAC_PATH_MAX { buf.resize_u8(MAC_PATH_MAX, 0) }
+    let len = Sys.proc_pidpath(pid, mut buf.view_of_mut(), MAC_PATH_MAX.to_u32())
+    if len <= 0 { return "" }
+    printable(buf.view_of()[0..min(len.to_u64(), MAC_PATH_MAX)], true)
+}
+
+/// Every process. Those of other users come without CPU time, memory or thread counts unless root asks.
+pub fn mac_processes(mut s: ProcessSampler) -> Vec<Process> needs { Sys } {
+    let now = std.perf.now_ns()
+    let hz = MAC_HZ.to_f64()
+    let cores = proc_sysconf(58, 1).to_f64() // _SC_NPROCESSORS_ONLN
+    let capacity = if s.last_sample is .Some(last) {
+        sat_sub(now, last).to_f64() / 1000000000.0 * hz * cores
+    } else {
+        0.0
+    }
+    // Start times count from the epoch, so the clock they are measured against does too.
+    let clock = mac_now().to_f64() / hz
+    let base: [u32; 2] = [0; 2]
+    if Sys.mach_timebase_info(mut base) != 0 || base[0] == 0 || base[1] == 0 { base = [1; 2] }
+
+    let pids: Vec<i32> = Vec.filled(4096, 0)
+    let count: u64 = 0
+    while true {
+        let size = (pids.len() * 4).to_i32()
+        let filled = Sys.proc_listallpids(mut pids.view_of_mut(), size)
+        if filled <= 0 { return [] }
+        count = min(filled.to_u64(), pids.len())
+        if count < pids.len() || pids.len() >= 1_000_000 { break }
+        pids = Vec.filled(pids.len() * 2, 0)
+    }
+
+    let users: Map<u32, str> = Map.new()
+    let processes = Vec.with_capacity<Process>(count)
+    s.spare.clear()
+    for i in 0..count {
+        let pid = pids[i]
+        let bsd: [u8; 136] = [0; 136]
+        if !mac_pid_info(pid, 3, mut bsd) { continue }
+        let task: [u8; 96] = [0; 96]
+        if !mac_pid_info(pid, 4, mut task) { task = [0; 96] }
+        let name = mac_field(bsd[64..96])
+        if name.len() == 0 { name = mac_field(bsd[48..64]) }
+        let status = std.bytes.load_u32_le(bsd, 4)
+        let running = std.bytes.load_u32_le(task, 88) > 0
+        let state: u8 = match status {
+            1 => 'I',
+            2 => if running { 'R' } else { 'S' },
+            3 => 'S',
+            4 => 'T',
+            5 => 'Z',
+            _ => '?',
+        }
+        // Task times are in Mach absolute-time units.
+        let spent = sat_add(std.bytes.load_u64_le(task, 16), std.bytes.load_u64_le(task, 24))
+        let ticks = sat_mul(spent, base[0].to_u64()) / base[1].to_u64() / 1000
+        let p = Process {
+            pid, state,
+            ppid: std.bytes.load_i32_le(bsd, 16),
+            nice: std.bytes.load_i32_le(bsd, 116),
+            threads: std.bytes.load_u32_le(task, 84).to_u64(),
+            start: mac_started(bsd),
+            name: proc_name(name),
+            command: mac_command(pid, mut s.text),
+            user: proc_user(std.bytes.load_u32_le(bsd, 20), mut users, mut s.passwd),
+            rss: std.bytes.load_u64_le(task, 8),
+            kernel: pid == 0,
+        }
+        processes.push(proc_record(mut s, move p, ticks, capacity, clock, hz))
+    }
+    std.mem.swap(mut s.previous, mut s.spare)
+    s.last_sample = .Some(now)
+    processes
+}
+
+/// macOS has no pidfd, so the start-time check and the signal are two steps. PIDs are handed out in
+/// sequence, which makes reuse between them very unlikely, but not impossible.
+pub fn mac_send(id: ProcId, signal: i32) -> Option<std.os.Errno> needs { Sys } {
+    // kill() takes 0 and negative PIDs as process groups; only ever target one process.
+    if id.pid <= 0 || !(mac_start(id.pid) == Option.Some(id.start)) { return .Some(std.os.Errno { code: 3 }) }
+    try {
+        let _ = Sys.kill(id.pid, signal)?
+        .None
+    } catch {
+        std.os.Errno { code } => .Some(std.os.Errno { code }),
+    }
+}

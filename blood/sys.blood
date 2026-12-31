@@ -2,7 +2,7 @@
 namespace pybtop
 
 /// Struct results come back in caller-owned `u64` words, which keeps them aligned; see `word_u32`.
-/// Offsets are those of 64-bit Linux glibc.
+/// Offsets are those of 64-bit Linux glibc, or of macOS for the calls only `macos.blood` makes.
 pub shareable extern service Sys {
     fn openat(dirfd: i32, @ptr path: [u8], flags: i32, ...mode: u32) -> i32 = "openat"
     fn read(fd: i32, mut out: [u8]) -> i64 = "read"
@@ -25,6 +25,28 @@ pub shareable extern service Sys {
     fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
     fn dlsym(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
     fn dlclose(lib: u64) -> i32 = "dlclose"
+    fn getpid() -> i32 = "getpid"
+
+    // macOS only: each is linked only where code for that system calls it.
+    fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn gettimeofday(@ptr mut out: [u8], zone: u64) -> i32 = "gettimeofday"
+    fn getloadavg(@ptr mut out: [f64], n: i32) -> i32 = "getloadavg"
+    fn sysctl(@ptr mib: [i32], n: u32, @ptr mut out: [u8], mut len: u64, value: u64, size: u64) -> i32 = "sysctl"
+    /// `sysctl` with a null output, which asks for the size alone.
+    fn sysctl_size(@ptr mib: [i32], n: u32, out: u64, mut len: u64, value: u64, size: u64) -> i32 = "sysctl"
+    fn sysctlbyname(name: std.ffi.CStr, @ptr mut out: [u8], mut len: u64, value: u64, size: u64) -> i32 = "sysctlbyname"
+    fn mach_host_self() -> u32 = "mach_host_self"
+    fn mach_task_self() -> u32 = "mach_task_self"
+    fn mach_timebase_info(@ptr mut out: [u32]) -> i32 = "mach_timebase_info"
+    fn host_processor_info(host: u32, flavor: i32, mut count: u32, mut info: u64, mut len: u32) -> i32 = "host_processor_info"
+    fn host_statistics64(host: u32, flavor: i32, @ptr mut out: [u64], mut count: u32) -> i32 = "host_statistics64"
+    fn vm_deallocate(task: u32, address: u64, size: u64) -> i32 = "vm_deallocate"
+    fn getfsstat(@ptr mut out: [u8], size: i32, flags: i32) -> i32 = "getfsstat"
+    fn getfsstat_count(out: u64, size: i32, flags: i32) -> i32 = "getfsstat"
+    fn if_indextoname(index: u32, @ptr mut name: [u8]) -> u64 = "if_indextoname"
+    fn proc_listallpids(@ptr mut out: [i32], size: i32) -> i32 = "proc_listallpids"
+    fn proc_pidinfo(pid: i32, flavor: i32, arg: u64, @ptr mut out: [u8], size: i32) -> i32 = "proc_pidinfo"
+    fn proc_pidpath(pid: i32, @ptr mut out: [u8], size: u32) -> i32 = "proc_pidpath"
 }
 
 /// NVML entry points, called through addresses `Sys.dlsym` returned. `fp` is never 0 at a call.

@@ -1,0 +1,56 @@
+namespace pybtop
+
+test "process arguments stop before the environment" {
+    let record = b"\x03\0\0\0/bin/sh\0\0\0\0sh\0-c\0a b\0SECRET=1\0"
+    assert mac_arguments(record) == "sh -c a b"
+    assert mac_arguments(record[0..19]) == "sh -"
+    assert mac_arguments(record[0..9]) == ""
+    assert mac_arguments("") == ""
+    assert mac_arguments(b"\0\0\0\0/bin/sh\0\0SECRET=1\0") == ""
+}
+
+test "routing messages stop at truncated records" {
+    let table = b"\x06\0\x01\x02\x03\x04\x05\0\x09\x09"
+    let at: u64 = 0
+    let .Some(m) = mac_message(table, mut at) else { assert false; return }
+    assert m.len() == 6 && at == 6
+    assert mac_message(table, mut at).is_none()
+    at = 0
+    assert mac_message(b"\x02\0\0\0", mut at).is_none()
+}
+
+test "a default route may have a shortened address" {
+    let m: [u8; 108] = [0; 108]
+    m[8] = 1
+    m[12] = 1
+    assert mac_is_default(m)
+    m[92] = 16
+    assert mac_is_default(m)
+    m[96] = 10
+    assert !mac_is_default(m)
+    m[96] = 0
+    m[8] = 2
+    assert !mac_is_default(m)
+    assert !mac_is_default(m[0..92])
+}
+
+@target(os: "macos")
+test "samples this Mac" {
+    provide { std.Unsafe, Sys, std.sys.SystemFs, std.os.FdAtSys } {
+        let sampler = SystemSampler {}
+        let s = sampler.sample()
+        assert !s.cpu_name.is_empty() && s.cores.len() > 0 && s.uptime > 0
+        assert s.mem_total > 0 && s.mem_used > 0 && s.mem_used <= s.mem_total
+        assert s.disks[0].mount == "/" && s.disks[0].used <= s.disks[0].total
+        let loopback = false
+        for n in s.networks { if n.name == "lo0" && n.ip == "127.0.0.1" { loopback = true } }
+        assert loopback
+        let pid = Sys.getpid()
+        let found = false
+        let processes = ProcessSampler {}
+        for p in processes.sample() {
+            if p.pid == pid { found = p.rss > 0 && p.threads > 0 && !p.command.is_empty() && p.elapsed < 3600 }
+        }
+        assert found
+    }
+}
