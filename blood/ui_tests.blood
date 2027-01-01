@@ -43,8 +43,8 @@ test "odd history is right aligned and mirrored within and across rows" {
     let ui = Ui.new(3, 4)
     ui.p = Palette.new(true)
     let history = uit_series([200, 100, 0])
-    ui.graph(rect(0, 0, 3, 2), history, 200, .Cpu, false)
-    ui.graph(rect(0, 2, 3, 2), history, 200, .Cpu, true)
+    ui.graph(rect(0, 0, 3, 2), history, 200, .Cpu, false, true)
+    ui.graph(rect(0, 2, 3, 2), history, 200, .Cpu, true, true)
     assert uit_line(ui, 0) == " ⢸ "
     assert uit_line(ui, 1) == " ⣸⣇"
     assert uit_line(ui, 2) == " ⢹⡏"
@@ -55,7 +55,7 @@ test "odd history is right aligned and mirrored within and across rows" {
 test "clipped graph keeps sample positions and meter uses rounded thresholds" {
     let ui = Ui.new(3, 2)
     let p = ui.p
-    ui.graph(rect(0, 0, 4, 1), uit_series([99, 0, 0, 5, 30, 60, 100, 0, 0]), 100, .Cpu, false)
+    ui.graph(rect(0, 0, 4, 1), uit_series([99, 0, 0, 5, 30, 60, 100, 0, 0]), 100, .Cpu, false, true)
     ui.meter(rect(0, 1, 3, 1), 66.9, .Cpu)
     assert uit_line(ui, 0) == "⣀⣠⣾"
     assert uit_line(ui, 1) == "■■■"
@@ -156,7 +156,7 @@ test "compact columns track their values and leave the scrollbar clickable" {
 
 test "compact layout scrolls to absolute row even with details and gpu" {
     let d = Dashboard {
-        panels: [true; 4], show_gpu: true, show_disks: true, selected: 99, detail: .Some(ProcId { pid: 99, start: 0 }),
+        panels: [true; 4], show_gpu: true, show_disks: true, selected: 99, picked: true, detail: .Some(ProcId { pid: 99, start: 0 }),
     }
     d.gpus.push(Gpu {})
     for i in 0..100u64 {
@@ -367,4 +367,47 @@ test "the smallest screens only ask to be resized" {
             assert d.targets.is_empty()
         }
     }
+}
+
+/// Every expected colour here was read from btop 1.3.0's own screen with its Default theme.
+test "gradients match btop's integer steps" {
+    let p = Palette.new(false)
+    assert p.step(.Cpu, 9) == terminal.hex_color(0x86c993)
+    assert p.step(.Cpu, 3) == terminal.hex_color(0x7cca99)
+    assert p.step(.Used, 10) == terminal.hex_color(0x723634)
+    assert p.step(.Free, 100) == terminal.hex_color(0xdcff85)
+    assert p.step(.RowFade, 0) == terminal.hex_color(0xcccccc)
+    assert p.back == terminal.hex_color(0)
+}
+
+test "tall graphs colour by row and leave zero samples to the dots below" {
+    let p = Palette.new(false)
+    let ui = Ui.new(2, 9)
+    let full = uit_series([100, 100, 100, 100])
+    ui.graph(rect(0, 0, 2, 9), full, 100, .Cpu, false, true)
+    // The nine CPU rows of a 160x50 btop, top and bottom.
+    assert uit_fg(ui, 1, 0) == terminal.hex_color(0xdc4c4c)
+    assert uit_fg(ui, 1, 8) == p.step(.Cpu, 12)
+    ui.graph(rect(0, 0, 2, 9), full, 100, .Cpu, true, true)
+    assert uit_fg(ui, 1, 0) == p.step(.Cpu, 11)
+    assert uit_fg(ui, 1, 8) == p.step(.Cpu, 100)
+
+    let quiet = Ui.new(1, 1)
+    quiet.text(rect(0, 0, 1, 1), "⣀", ink(p.dim))
+    quiet.graph(rect(0, 0, 1, 1), uit_series([0, 0]), 100, .Cpu, false, false)
+    assert uit_fg(quiet, 0, 0) == p.dim
+}
+
+test "process rows are tinted by use and fade away from the selection" {
+    let d = Dashboard { page: 20, picked: true, system: System { mem_total: 100 } }
+    d.processes.push(Process {})
+    for cpu in [0.0f64, 0.0, 0.0, 100.0] { d.rows.push(ProcessRow { cpu }) }
+    let p = Palette.new(false)
+    assert proc_row_ink(p, d, 0, true).cpu == p.selected_fg
+    let near = proc_row_ink(p, d, 1, false)
+    assert near.text == p.main && near.cpu == terminal.hex_color(0x80d0a3)
+    assert proc_row_ink(p, d, 2, false).text == p.step(.RowFade, 5)
+    assert proc_row_ink(p, d, 3, false).cpu == p.step(.Process, 90)
+    let basic = proc_row_ink(Palette.new(true), d, 3, false)
+    assert basic.text == terminal.ansi(7) && basic.cpu == terminal.ansi(1)
 }

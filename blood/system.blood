@@ -68,7 +68,10 @@ priv fn system_linux(mut s: SystemSampler) -> System needs { Sys, std.sys.Fs } {
     let up = s.buf.bytes()
     let dot = std.bytes.find_byte(up, 0, up.len(), '.')
     system.uptime = parse_num(up[0..dot]) ?? 0
-    system.temp_c = system_temperature(mut s.buf)
+    if system_temperature(mut s.buf) is .Some(found) {
+        system.temp_c = .Some(found.0)
+        system.temp_max = found.1
+    }
     system.battery = system_battery(mut s.buf)
     let _ = s.buf.load("/proc/meminfo", ANY_SIZE)
     let _ = s.aux.load("/proc/spl/kstat/zfs/arcstats", ANY_SIZE)
@@ -169,7 +172,12 @@ priv fn system_celsius(mut buf: FileBuf, path: [u8]) -> Option<f64> needs { Sys 
 
 const SENSOR_CHIPS: [str; 6] = ["coretemp", "k10temp", "zenpower", "cpu_thermal", "cpu-thermal", "acpitz"]
 
-priv fn system_temperature(mut buf: FileBuf) -> Option<f64> needs { Sys, std.sys.Fs } {
+/// A sensor's critical temperature, or btop's default of 95 °C where the driver gives none.
+priv fn system_critical(mut buf: FileBuf, path: str) -> u64 needs { Sys } {
+    if system_celsius(mut buf, path) is .Some(t) && t >= 1.0 { t.to_u64() } else { 95 }
+}
+
+priv fn system_temperature(mut buf: FileBuf) -> Option<(f64, u64)> needs { Sys, std.sys.Fs } {
     let chips: Vec<(u64, str)> = []
     for dir in sys_entries("/sys/class/hwmon") {
         let name = sys_word(mut buf, "$dir/name")
@@ -184,10 +192,15 @@ priv fn system_temperature(mut buf: FileBuf) -> Option<f64> needs { Sys, std.sys
     chips.sort_by_key { c => c.0 }
     for chip in chips {
         // Linux's coretemp, k10temp and zenpower expose package/Tctl on temp1.
-        if system_celsius(mut buf, "${chip.1}/temp1_input") is .Some(t) { return .Some(t) }
+        if system_celsius(mut buf, "${chip.1}/temp1_input") is .Some(t) {
+            return .Some((t, system_critical(mut buf, "${chip.1}/temp1_crit")))
+        }
         for e in std.sys.Fs.list(chip.1) ?? [] {
             if e.name.starts_with("temp") && e.name.ends_with("_input") {
-                if system_celsius(mut buf, "${chip.1}/${e.name}") is .Some(t) { return .Some(t) }
+                if system_celsius(mut buf, "${chip.1}/${e.name}") is .Some(t) {
+                    let limit = "${chip.1}/${e.name.replace("_input", "_crit")}"
+                    return .Some((t, system_critical(mut buf, limit)))
+                }
             }
         }
     }
@@ -195,7 +208,7 @@ priv fn system_temperature(mut buf: FileBuf) -> Option<f64> needs { Sys, std.sys
         let kind = sys_word(mut buf, "$dir/type")
         if std.bytes.eq(kind, "x86_pkg_temp") || std.bytes.eq(kind, "cpu-thermal")
             || std.bytes.eq(kind, "cpu_thermal") || std.bytes.eq(kind, "acpitz") {
-            if system_celsius(mut buf, "$dir/temp") is .Some(t) { return .Some(t) }
+            if system_celsius(mut buf, "$dir/temp") is .Some(t) { return .Some((t, 95)) }
         }
     }
     .None

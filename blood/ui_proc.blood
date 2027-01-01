@@ -98,13 +98,50 @@ pub fn Ui.processes(mut ui: Ui, a: Rect, mut d: Dashboard) {
         if d.rows[i].index >= d.processes.len() { continue }
         let line = row(list, i - d.scroll)
         ui.hit(line, .Row(i))
-        let selected = i == d.selected
+        let selected = d.picked && i == d.selected
         if selected { ui.fill(line, p.selected_fg, p.selected_bg, true) }
-        let look = ink(if selected { p.selected_fg } else { p.main })
+        let look = proc_row_ink(p, d, i, selected)
         for c in columns {
             if !c.cell.is_empty() { ui.proc_cell(rect(c.cell.x, line.y, c.cell.w, c.cell.h), c.key, i, d, look) }
         }
     }
+}
+
+/// The colours of one row: plain text, then the tints of its CPU, memory and thread columns.
+@derive(Copy)
+priv struct ProcInk {
+    text: terminal.Color
+    cpu: terminal.Color
+    mem: terminal.Color
+    threads: terminal.Color
+    dots: terminal.Color
+}
+
+/// btop's row colours: usage goes from green to red, and everything fades to grey with distance
+/// from the selection. Basic colours have no greys to fade through.
+priv fn proc_row_ink(p: Palette, d: Dashboard, i: u64, selected: bool) -> ProcInk {
+    if selected {
+        let c = p.selected_fg
+        return ProcInk { text: c, cpu: c, mem: c, threads: c, dots: c }
+    }
+    let at = i - d.scroll
+    let chosen = if d.picked { sat_sub(d.selected + 1, d.scroll) } else { 0 }
+    let away = (if chosen > at { chosen - at } else { at - chosen }) * 100 / max(d.page, 1)
+    let entry = d.rows[i]
+    ProcInk {
+        text: if p.low { p.main } else { p.step(.RowFade, away) },
+        cpu: proc_tint(p, std.f64.round(entry.cpu).to_u64(), away),
+        mem: proc_tint(p, percent(entry.rss, d.system.mem_total).to_u64(), away),
+        threads: proc_tint(p, entry.threads / 3, away),
+        dots: p.dim,
+    }
+}
+
+priv fn proc_tint(p: Palette, value: u64, away: u64) -> terminal.Color {
+    let v = min(value, 100)
+    if p.low { return p.step(.Process, v) }
+    let level = sat_sub(v + 100, away)
+    if level < 100 { p.step(.RowTint, level) } else { p.step(.Process, level - 100) }
 }
 
 /// A column heading, with an arrow and a sort target outside tree mode.
@@ -125,28 +162,29 @@ priv fn Ui.proc_title(mut ui: Ui, c: ProcColumn, d: Dashboard) {
     if d.tree {
         ui.text(target, title, bold(p.title))
     } else {
-        ui.button(target, title, .SortBy(c.key), if active { p.hot } else { p.title })
+        ui.button(target, title, .SortBy(c.key), p.title)
     }
 }
 
 /// `s` at the right end of `a`, or cut at its right edge where it does not fit.
 priv fn Ui.proc_right(mut ui: Ui, a: Rect, s: str, look: Ink) { ui.text(right(a, width(s)), s, look) }
 
-priv fn Ui.proc_cell(mut ui: Ui, cell: Rect, key: Sort, i: u64, d: Dashboard, look: Ink) {
+priv fn Ui.proc_cell(mut ui: Ui, cell: Rect, key: Sort, i: u64, d: Dashboard, row: ProcInk) {
+    let look = ink(row.text)
     let entry = d.rows[i]
     let task = d.processes[entry.index]
     match key {
         .Pid => ui.text(cell, pad_left("${task.pid}", 8), look),
         .Program => {
             let used: u64 = if d.tree { ui.proc_branch(cell, i, d, look) } else { 0 }
-            ui.text(cols(cell, used, cell.w), task.name, look)
+            ui.text(cols(cell, used, cell.w), task.name, ink(row.cpu))
         }
         .Command => {
             if task.command.is_empty() { ui.text(cell, "[${task.name}]", look) } else { ui.text(cell, task.command, look) }
         }
         .Threads => {
             let n = entry.threads
-            ui.proc_right(cell, if n > 9999 { "${n / 1000}K" } else { "$n" }, look)
+            ui.proc_right(cell, if n > 9999 { "${n / 1000}K" } else { "$n" }, ink(row.threads))
         }
         .User => {
             if width(task.user) > cell.w {
@@ -157,13 +195,16 @@ priv fn Ui.proc_cell(mut ui: Ui, cell: Rect, key: Sort, i: u64, d: Dashboard, lo
         }
         .Memory => {
             let text = if d.mem_bytes { short_bytes(entry.rss) } else { fixed(percent(entry.rss, d.system.mem_total), 1) }
-            ui.proc_right(cell, text, look)
+            ui.proc_right(cell, text, ink(row.mem))
         }
         .Cpu | .Lazy => {
             let graph = cols(cell, 0, 5)
-            ui.text(graph, "⣀⣀⣀⣀⣀", ink(ui.p.dim))
-            ui.proc_graph(graph, task.cpu_history, d.cpu_scale())
-            ui.text(right(cell, 4), pad_left(proc_cpu_text(entry.cpu), 4), look)
+            ui.text(graph, "⣀⣀⣀⣀⣀", ink(row.dots))
+            let scale = d.cpu_scale()
+            ui.graph_samples(graph, 100, .Flat(row.cpu), false, false) { k =>
+                if task.cpu_history.newest(k) is .Some(n) { .Some(proc_spark(n * scale)) } else { .None }
+            }
+            ui.text(right(cell, 4), pad_left(proc_cpu_text(entry.cpu), 4), ink(row.cpu))
         }
     }
 }
@@ -192,9 +233,8 @@ priv fn Ui.proc_branch(mut ui: Ui, cell: Rect, i: u64, d: Dashboard, look: Ink) 
     depth * 3 + 4
 }
 
-priv fn Ui.proc_graph(mut ui: Ui, a: Rect, history: CpuHistory, scale: u64) {
-    ui.graph_samples(a, 100, .Cpu, false) { i => if history.newest(i) is .Some(n) { .Some(n * scale) } else { .None } }
-}
+/// The height of a small CPU graph in percent. btop lifts any use under 5% so that it shows.
+priv fn proc_spark(tenths: u64) -> u64 { if tenths >= 1 && tenths < 50 { 5 } else { (tenths + 5) / 10 } }
 
 priv fn Ui.proc_scrollbar(mut ui: Ui, top: Rect, d: Dashboard) {
     let look = ink(ui.p.main)
@@ -249,15 +289,17 @@ priv fn Ui.proc_toolbar(mut ui: Ui, a: Rect, d: Dashboard) {
     let offsets: [u64; 3] = [6, 15, 25]
     let labels: [str; 3] = ["tree", "reverse", "per-core"]
     let keys: [u32; 3] = ['e', 'r', 'c']
+    let active: [bool; 3] = [d.tree, d.reverse, d.per_core]
     for i in 0..3u64 {
         if a.w > limits[i] + sort_w {
             left = sat_sub(x, offsets[i])
-            ui.badge(cols(a, left, offsets[i]), labels[i], keys[i], p.proc, false)
+            ui.badge(cols(a, left, offsets[i]), labels[i], keys[i], p.proc, false, active[i])
         }
     }
     if d.query.is_empty() {
-        ui.button(cols(a, 10, 6), "filter", .Key('/'), p.title)
-        ui.text(cols(a, 10, 1), "f", bold(p.hot))
+        ui.text(cols(a, 10, 6), "filter", ink(p.title))
+        ui.text(cols(a, 10, 1), "f", ink(p.hot))
+        ui.hit(cols(a, 10, 6), .Key('/'))
         ui.text(cols(a, 16, 1), "┌", ink(p.proc))
     } else {
         let room = sat_sub(left, 17)
@@ -289,18 +331,20 @@ priv fn Ui.proc_footer(mut ui: Ui, a: Rect, d: Dashboard) {
         ui.text(cols(a, 2 + width(hint), 1), "└", ink(p.proc))
         return
     }
-    ui.text(cols(a, 2, 1), "↑", bold(p.hot))
-    ui.text(cols(a, 3, 8), " select ", ink(p.title))
+    let count = d.rows.len()
+    let active = d.picked && count > 0
+    let hot = bold(if active { p.hot } else { p.dim })
+    ui.text(cols(a, 2, 1), "↑", hot)
+    ui.text(cols(a, 3, 8), " select ", bold(p.title))
     ui.text(cols(a, 11, 1), "↓", bold(p.hot))
     ui.text(cols(a, 12, 2), "└┘", ink(p.proc))
-    ui.text(cols(a, 14, 5), "info ", ink(p.title))
-    ui.text(cols(a, 19, 1), "↵", bold(p.hot))
+    ui.text(cols(a, 14, 5), "info ", bold(if active { p.title } else { p.dim }))
+    ui.text(cols(a, 19, 1), "↵", hot)
     ui.text(cols(a, 20, 1), "└", ink(p.proc))
-    let count = d.rows.len()
-    if count > 0 { ui.hit(cols(a, 14, 6), .Detail) }
-    let position = "${min(d.selected + 1, count)}/$count"
+    if active { ui.hit(cols(a, 14, 6), .Detail) }
+    let position = "${if active { min(d.selected + 1, count) } else { 0 }}/$count"
     let end = sat_sub(a.w, 3 + width(position))
-    ui.proc_actions(cols(a, 21, sat_sub(end, 21)), a.w > 60, a.w > 55, count > 0, true)
+    ui.proc_actions(cols(a, 21, sat_sub(end, 21)), a.w > 60, a.w > 55, active, true)
     ui.text(cols(a, end, 1), "┘", ink(p.proc))
     ui.text(cols(a, end + 1, width(position)), position, bold(p.title))
     ui.text(right(a, 2), "└", ink(p.proc))
@@ -319,10 +363,10 @@ priv fn Ui.proc_actions(mut ui: Ui, a: Rect, terminate: bool, kill: bool, enable
         let cell = cols(a, x, w)
         if cell.w < w { break }
         if enabled {
-            ui.badge(cell, labels[i], keys[i], p.proc, bottom)
+            ui.badge(cell, labels[i], keys[i], p.proc, bottom, true)
         } else {
             ui.text(cell, if bottom { "┘" } else { "┐" }, ink(p.proc))
-            ui.text(cols(cell, 1, w - 2), labels[i], ink(p.dim))
+            ui.text(cols(cell, 1, w - 2), labels[i], bold(p.dim))
             ui.text(right(cell, 1), if bottom { "└" } else { "┌" }, ink(p.proc))
         }
         x += w
@@ -368,7 +412,7 @@ priv fn Ui.proc_detail(mut ui: Ui, a: Rect, d: Dashboard, id: ProcId) {
     ui.repeat(cols(divider, 1, sat_sub(a.w, 2)), '─', p.proc)
     ui.text(right(divider, 1), "┤", ink(p.proc))
     ui.text(cols(divider, split, 1), "┴", ink(p.divider))
-    ui.badge(cols(divider, 2, 7), "⁴proc", '4', p.proc, false)
+    ui.badge(cols(divider, 2, 7), "⁴proc", '4', p.proc, false, true)
     ui.text(cols(divider, 3, 1), "⁴", bold(p.hot))
     ui.text(cols(a, split, 1), "┬", ink(p.proc))
     for i in 1..DETAIL_ROWS { ui.text(cols(row(a, i), split, 1), "│", ink(p.divider)) }
@@ -388,7 +432,7 @@ priv fn Ui.proc_detail(mut ui: Ui, a: Rect, d: Dashboard, id: ProcId) {
     // The actions apply to the selected row, so they dim when it is another process.
     let enabled = false
     if d.rows.get_view(d.selected) is .Some(r) {
-        if d.processes.get_view(r.index) is .Some(t) { enabled = t.pid == id.pid && t.start == id.start }
+        if d.processes.get_view(r.index) is .Some(t) { enabled = d.picked && t.pid == id.pid && t.start == id.start }
     }
     ui.proc_actions(cols(info, 0, sat_sub(info.w, 9)), a.w > 55, true, enabled, false)
     ui.text(right(a, 10), "┐", ink(p.proc))
@@ -420,7 +464,9 @@ priv fn Ui.proc_facts(mut ui: Ui, chart: Rect, info: Rect, d: Dashboard, t: u64)
         ui.text(proc_centered(row(field, 2), values[i]), values[i], ink(color))
     }
     let scale = d.cpu_scale()
-    ui.proc_graph(chart, task.cpu_history, scale)
+    ui.graph_samples(chart, 100, .By(.Cpu), false, true) { i =>
+        if task.cpu_history.newest(i) is .Some(n) { .Some((n * scale + 5) / 10) } else { .None }
+    }
     ui.text(chart, "${proc_cpu_text(task.cpu * scale.to_f64())}%", bold(p.title))
     ui.text(row(chart, 2), "C", ink(p.main))
     ui.text(row(chart, 3), "P", ink(p.main))
@@ -443,7 +489,7 @@ priv fn Ui.proc_facts(mut ui: Ui, chart: Rect, info: Rect, d: Dashboard, t: u64)
     }
     let top = sat_mul(first, 2)
     if d.system.mem_total > 0 { top = min(top, d.system.mem_total) }
-    ui.graph(graph, rss, top, .Process, false)
+    ui.graph_samples(graph, top, .Flat(p.misc), false, false) { i => rss.newest(i) }
     ui.text(cols(memory, sat_sub(third * 2, 1), third), short_bytes(task.rss), bold(p.title))
     ui.proc_command_lines(info, task)
 }

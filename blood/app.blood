@@ -178,7 +178,7 @@ pub fn App.on_gpus(mut a: App, move g: Vec<Gpu>) {
 }
 
 pub fn App.selected_id(a: App) -> Option<ProcId> {
-    if a.settings.d.selected < a.settings.d.rows.len() {
+    if a.settings.d.picked && a.settings.d.selected < a.settings.d.rows.len() {
         .Some(a.settings.d.processes[a.settings.d.rows[a.settings.d.selected].index].id())
     } else {
         .None
@@ -308,7 +308,8 @@ priv fn App.act(mut a: App, action: Action) -> Clicked {
             a.settings.d.history.detail_mem.clear()
         },
         .Row(index) => {
-            if index == a.settings.d.selected { return .Press(.Enter) }
+            if a.settings.d.picked && index == a.settings.d.selected { return .Press(.Enter) }
+            a.settings.d.picked = true
             a.settings.d.selected = min(index, sat_sub(a.settings.d.rows.len(), 1))
         },
         .SortBy(by) => {
@@ -415,12 +416,22 @@ priv fn App.dashboard_key(mut a: App, key: Key) {
         .F1 => { a.modal = .Help },
         .F2 => a.open(.Options),
         .Esc => a.open(.Menu),
-        .Up => { a.settings.d.selected = sat_sub(a.settings.d.selected, 1) },
-        .Down => { a.settings.d.selected = min(a.settings.d.selected + 1, last) },
-        .PageUp => { a.settings.d.selected = sat_sub(a.settings.d.selected, page) },
-        .PageDown => { a.settings.d.selected = min(a.settings.d.selected + page, last) },
-        .Home => { a.settings.d.selected = 0 },
-        .End => { a.settings.d.selected = last },
+        .Up => {
+            // Past the first row, the selection goes away again.
+            if a.settings.d.selected == 0 { a.settings.d.picked = false }
+            a.settings.d.selected = sat_sub(a.settings.d.selected, 1)
+        },
+        .Down => {
+            if a.settings.d.picked {
+                a.settings.d.selected = min(a.settings.d.selected + 1, last)
+            } else {
+                a.pick(a.settings.d.scroll)
+            }
+        },
+        .PageUp => a.pick(sat_sub(a.settings.d.selected, page)),
+        .PageDown => a.pick(min(a.settings.d.selected + page, last)),
+        .Home => a.pick(0),
+        .End => a.pick(last),
         .Enter => a.toggle_detail(id),
         .Left | .Right => {
             if a.settings.d.tree { return }
@@ -434,6 +445,11 @@ priv fn App.dashboard_key(mut a: App, key: Key) {
         },
         .Backspace | .ClearLine | .Other => {},
     }
+}
+
+priv fn App.pick(mut a: App, row: u64) {
+    a.settings.d.selected = row
+    a.settings.d.picked = true
 }
 
 priv fn App.toggle_detail(mut a: App, id: Option<ProcId>) {
@@ -490,7 +506,7 @@ priv fn App.char_key(mut a: App, c: u32, id: Option<ProcId>) {
                 a.settings.d.zero_tx = a.settings.d.system.networks[i].tx
             }
         },
-        ' ' | '+' | '-' if a.settings.d.tree && a.settings.d.panels[3] => {
+        ' ' | '+' | '-' if a.settings.d.tree && a.settings.d.panels[3] && a.settings.d.picked => {
             if id is .Some(p) {
                 if c == '+' || (c == ' ' && a.collapsed.contains(p.pid)) {
                     let _ = a.collapsed.remove(p.pid)

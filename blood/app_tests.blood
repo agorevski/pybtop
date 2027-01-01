@@ -7,6 +7,7 @@ priv fn app_sample() -> App {
         Process { pid: 3, start: 10, name: "café" },
         Process { pid: 5, start: 20, name: "worker" },
     ])
+    a.settings.d.picked = true
     a
 }
 
@@ -61,6 +62,23 @@ test "sorting and refresh keep the selected identity" {
     }
 }
 
+test "no row is chosen until the list is navigated, and up past the first lets go" {
+    provide { std.Unsafe, Sys } {
+        let a = app_sample()
+        a.settings.d.picked = false
+        app_press(mut a, [.Enter, .Char('s')])
+        assert a.settings.d.detail is .None && a.modal is .None
+        app_press(mut a, [.Down])
+        assert app_pid(a) == 3
+        app_press(mut a, [.Down, .Up])
+        assert app_pid(a) == 3
+        app_press(mut a, [.Up])
+        assert app_pid(a) == 0
+        app_press(mut a, [.End])
+        assert app_pid(a) == 5
+    }
+}
+
 priv fn app_nets(names: Vec<str>) -> System {
     let s = System {}
     for name in names { s.networks.push(Network { name: name.clone(), down_bps: 80, rx: 123 }) }
@@ -90,6 +108,10 @@ test "only y signals, and only the same process instance" {
         assert start > 0
         let a = App.new(Settings.new())
         a.on_processes([Process { pid, start: start + 1, name: "cat" }])
+        // With no row chosen there is nothing to signal.
+        app_press(mut a, [.Char('k')])
+        assert a.modal is .None && app_pid(a) == 0
+        app_press(mut a, [.Down])
         app_press(mut a, [.Char('t'), .Char('y')])
         assert a.settings.d.status == "cat ($pid): No such process (os error 3)"
         assert a.expires.is_some()

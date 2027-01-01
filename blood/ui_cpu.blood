@@ -47,7 +47,7 @@ pub fn Ui.cpu(mut ui: Ui, a: Rect, d: Dashboard) {
     let inside = ui.panel(a, if d.cpu_bottom { "" } else { "cpu" }, '1', p.cpu)
     if d.cpu_bottom {
         let title = cols(row(a, a.h - 1), 2, 6)
-        ui.badge(title, "¹cpu", '1', p.cpu, true)
+        ui.badge(title, "¹cpu", '1', p.cpu, true, true)
         ui.text(cols(title, 1, 1), "¹", bold(p.hot))
         ui.text(cols(title, 2, 3), "cpu", bold(p.title))
     }
@@ -58,15 +58,15 @@ pub fn Ui.cpu(mut ui: Ui, a: Rect, d: Dashboard) {
 
     let chart = cols(inside, 0, sat_sub(inside.w, meter.w))
     let upper = take_top(mut chart, div_ceil(sat_sub(chart.h, if gpus > 0 { 1 } else { 0 }), 2))
-    ui.graph(upper, d.history.cpu, 100, .Cpu, false)
+    ui.graph(upper, d.history.cpu, 100, .Cpu, false, true)
     if gpus == 0 {
-        ui.graph(chart, d.history.cpu, 100, .Cpu, true)
+        ui.graph(chart, d.history.cpu, 100, .Cpu, true, true)
     } else {
         let mid = take_top(mut chart, 1)
         ui.text(rect(a.x, mid.y, 1, 1), "├", ink(p.cpu))
         ui.repeat(mid, '─', p.divider)
         if mid.y > meter.y && mid.y + 1 < meter.bottom() {
-            ui.text(rect(meter.x, mid.y, 1, 1), "┤", ink(p.cpu))
+            ui.text(rect(meter.x, mid.y, 1, 1), "┤", ink(p.divider))
         }
         let label = "total─▲▼─gpu-totals"
         ui.text(cols(mid, sat_sub(mid.w, width(label)) / 2, mid.w), label, ink(p.main))
@@ -82,16 +82,16 @@ priv fn Ui.cpu_header(mut ui: Ui, a: Rect, d: Dashboard) {
     let p = ui.p
     let bottom = d.cpu_bottom
     let bar = row(a, if bottom { a.h - 1 } else { 0 })
-    ui.badge(cols(bar, 10, 6), "menu", 'm', p.cpu, bottom)
+    ui.badge(cols(bar, 10, 6), "menu", 'm', p.cpu, bottom, true)
     let preset = if d.preset is .Some(n) { "preset $n" } else { "preset *" }
-    ui.badge(cols(bar, 16, 15), preset, 'p', p.cpu, bottom)
+    ui.badge(cols(bar, 16, 15), preset, 'p', p.cpu, bottom, true)
     let open = if bottom { "┘" } else { "┐" }
     let shut = if bottom { "└" } else { "┌" }
     let update = "${d.interval}ms"
     let controls = right(bar, width(update) + 8)
     ui.text(controls, open, ink(p.cpu))
     ui.button(cols(controls, 1, 2), "- ", .Interval(false), p.hot)
-    ui.text(cols(controls, 3, width(update)), update, ink(p.title))
+    ui.text(cols(controls, 3, width(update)), update, bold(p.title))
     ui.button(right(controls, 5), " +", .Interval(true), p.hot)
     ui.text(right(controls, 3), shut, ink(p.cpu))
 
@@ -133,7 +133,7 @@ priv fn Ui.gpu_charts(mut ui: Ui, area: Rect, d: Dashboard) {
         let count = n - i
         let w = div_ceil(chart.w + 1 - count, count)
         let col = cols(chart, 0, w)
-        if d.history.gpus.get_view(i) is .Some(values) { ui.graph(col, values, 100, .Cpu, true) }
+        if d.history.gpus.get_view(i) is .Some(values) { ui.graph(col, values, 100, .Cpu, true, true) }
         let label = if n == 1 && !name.is_empty() && width(name) + 2 <= w {
             name.to_owned()
         } else if !name.is_empty() && width(name) + 9 <= w {
@@ -177,14 +177,17 @@ priv fn Ui.cpu_meters(mut ui: Ui, a: Rect, d: Dashboard, columns: u64, gpus: u64
         if total.w >= 24 {
             let graph = right(total, 5)
             ui.text(graph, "⣀⣀⣀⣀⣀", ink(p.dim))
-            ui.graph(graph, d.history.temp, 100, .Temp, false)
+            // btop's scale: 23 °C up to the critical temperature.
+            ui.graph_samples(graph, max(d.system.temp_max, 1), .By(.Temp), false, false) { i =>
+                if d.history.temp.newest(i) is .Some(t) { .Some(sat_sub(t, 23)) } else { .None }
+            }
             total.w -= 6
         }
     }
     let cpu = d.system.cpu
     ui.text(total, "CPU ", bold(p.main))
     ui.meter(cols(total, 4, sat_sub(total.w, 9)), cpu, .Cpu)
-    ui.text(right(total, 5), "${pad_left(fixed(cpu, 0), 4)}%", ink(p.color(.Cpu, cpu)))
+    ui.share(right(total, 5), "${pad_left(fixed(cpu, 0), 4)}%", p.color(.Cpu, cpu))
 
     let cores = take_top(mut body, sat_sub(body.h, gpus))
     ui.core_grid(cores, d, columns)
@@ -211,15 +214,16 @@ priv fn Ui.core_grid(mut ui: Ui, a: Rect, d: Dashboard, columns: u64) {
             ui.text(cell, "+${count - i} more", ink(p.dim))
             break
         }
-        ui.text(cell, "C$i", bold(p.main))
+        ui.text(cell, "C", bold(p.main))
+        ui.text(cols(cell, 1, cell.w), "$i", ink(p.main))
         let graph_w: u64 = if cell.w >= 19 { 10 } else if cell.w >= 13 { 5 } else { 0 }
         let x = min(4, sat_sub(cell.w, 4))
         if graph_w > 0 {
             let graph = cols(cell, x, graph_w)
             ui.text(graph, "⣀⣀⣀⣀⣀⣀⣀⣀⣀⣀", ink(p.dim))
-            if d.history.cores.get_view(i) is .Some(hist) { ui.graph(graph, hist, 100, .Cpu, false) }
+            if d.history.cores.get_view(i) is .Some(hist) { ui.graph(graph, hist, 100, .Cpu, false, false) }
         }
-        ui.text(cols(cell, x + graph_w, 4), "${pad_left(fixed(value, 0), 3)}%", ink(p.color(.Cpu, value)))
+        ui.share(cols(cell, x + graph_w, 4), "${pad_left(fixed(value, 0), 3)}%", p.color(.Cpu, value))
         if i / rows + 1 < columns { ui.text(cols(line, column + cell.w, 1), "│", ink(p.divider)) }
     }
     let load = right(row(a, sat_sub(a.h, 1)), if full { sat_sub(pitch, 1) } else { a.w })
@@ -249,13 +253,14 @@ priv fn Ui.gpu_row(mut ui: Ui, line: Rect, d: Dashboard, i: u64) {
     if gpu.power_w is .Some(watts) { ui.gpu_metric(mut a, " ${fixed(watts, 1)}W", p.main) }
     if gpu.temp_c is .Some(temp) { ui.gpu_metric(mut a, " $temp°C", p.main) }
     if gpu.mem_total > 0 {
-        let used = percent(gpu.mem_used, gpu.mem_total)
-        ui.gpu_metric(mut a, " ${short_bytes(gpu.mem_used)}/${short_bytes(gpu.mem_total)}", p.color(.Used, used))
+        ui.gpu_metric(mut a, short_bytes(gpu.mem_total), p.main)
+        ui.gpu_metric(mut a, "/", p.dim)
+        ui.gpu_metric(mut a, " ${short_bytes(gpu.mem_used)}", p.main)
     }
     if gpu.utilization is .Some(util) {
         let value = util.to_f64()
         ui.meter(cols(a, 0, sat_sub(a.w, 5)), value, .Cpu)
-        ui.text(right(a, 4), "${pad_left("$util", 3)}%", ink(p.color(.Cpu, value)))
+        ui.share(right(a, 4), "${pad_left("$util", 3)}%", p.color(.Cpu, value))
     } else {
         ui.text(a, "N/A", ink(p.dim))
     }

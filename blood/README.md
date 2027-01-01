@@ -1,7 +1,8 @@
 # pybtop-blood
 
 A [Blood](https://github.com/anomalyco/blood) fork of the [Rust port](../rust/), with the same
-panels, keys, mouse targets and options. It draws the same frames; see [Differences](#differences).
+panels, keys, mouse targets and options. Its colours follow btop 1.3.0 more
+closely; see [Differences](#differences).
 Linux x86-64 with glibc or macOS 15+ on Apple silicon, and a UTF-8 terminal of at least 80 columns by
 24 rows.
 
@@ -83,6 +84,10 @@ programs don't lower it.
 
 ### Why Rust and Blood differ
 
+These runs predate the switch to btop's colours. In a short check afterwards, CPU use, drawing time and
+memory relative to Rust were about the same. Moving the selection now recolours every process row, so at
+20 keys/s Blood writes about six times as many bytes as Rust, where it used to write fewer.
+
 **This compares two programs, not two languages.** Known causes of the gap:
 
 - **Fewer system calls.** Blood's process sampler opens paths relative to `/proc` and reads each file
@@ -97,6 +102,14 @@ With GPU monitoring on, NVIDIA's library accounts for most of the memory in both
 
 ## Differences
 
+From the Rust port:
+
+- Colours follow btop 1.3.0's Default theme and source: tall graphs are coloured by height, idle graphs
+  stay grey, process rows are tinted by use and fade with distance from the selection, and the background
+  is true black instead of the terminal's own black.
+- No process is selected until you navigate or click the list, as in btop. `t`, `k`, `s` and Enter do
+  nothing until then, and Up from the first row clears the selection.
+- `-lc`, `-t` and `+t` last for one run. Press `L` to change the saved colour mode.
 - A resized or overdrawn double-width character is blanked, where Rust can leave half of it behind.
 - Lowercasing for sorting and filtering maps one character to one, so `İ` and a final `Σ` differ.
 - An error reading or writing the terminal is reported in Blood's own words.

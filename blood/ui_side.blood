@@ -23,6 +23,16 @@ priv fn side_human(n: u64, bits: bool) -> str {
 /// `side_human` joined by a rule, for sizes drawn on a separator.
 priv fn side_ruled(n: u64) -> str { side_human(n, false).replace(" ", "─") }
 
+/// Draws a `side_ruled` size with its rule in the divider colour, like the line it sits on.
+priv fn Ui.ruled(mut ui: Ui, a: Rect, size: str, look: Ink) {
+    let at = size.find("─") ?? size.len()
+    ui.text(a, size[0..at], look)
+    if at < size.len() {
+        ui.text(cols(a, at, 1), "─", ink(ui.p.divider))
+        ui.text(cols(a, at + 1, a.w), size[at + "─".len()..size.len()], look)
+    }
+}
+
 /// Fills the first row of `a` with one glyph.
 pub fn Ui.repeat(mut ui: Ui, a: Rect, c: u32, fg: terminal.Color) {
     if a.h == 0 { return }
@@ -38,33 +48,34 @@ pub fn Ui.memory(mut ui: Ui, a: Rect, d: Dashboard) {
         let split = half + half % 2
         ui.text(cols(row(a, 0), split, 1), "┬", ink(p.mem))
         for y in 1..=mem.h { ui.text(cols(row(a, y), split, 1), "│", ink(p.divider)) }
-        ui.text(cols(row(a, mem.h + 1), split, 1), "┴", ink(p.divider))
-        ui.badge(cols(a, split + 2, 7), "disks", 'd', p.mem, false)
-        ui.badge(right(a, 6), "io", 'i', p.mem, false)
-        if d.io_mode { ui.text(right(a, 5), "io", bold(p.hot)) }
+        ui.text(cols(row(a, mem.h + 1), split, 1), "┴", ink(p.mem))
+        ui.badge(cols(a, split + 2, 7), "disks", 'd', p.mem, false, true)
+        ui.badge(right(a, 6), "io", 'i', p.mem, false, d.io_mode)
         ui.disk_rows(cols(mem, split, mem.w), d)
         mem.w = split - 1
     } else {
-        ui.badge(right(a, 9), "disks", 'd', p.mem, false)
+        ui.badge(right(a, 9), "disks", 'd', p.mem, false, false)
         if d.system.swap_total > 0 {
             let swap = "┘Swap ${short_bytes(d.system.swap_used)}/${short_bytes(d.system.swap_total)}└"
             ui.text(cols(row(a, a.h - 1), 2, mem.w - 1), swap, ink(p.title))
         }
     }
-    ui.mem_stats(mem, d)
+    ui.mem_stats(mem, d, mem.right() + 1 < a.right())
 }
 
-/// A rule across `line`, joined to the borders on both sides of it.
-priv fn Ui.separator(mut ui: Ui, line: Rect, disk: bool) {
+/// A rule across `line`, joined to the lines on both sides of it: the panel border where `left` or
+/// `right` says so, otherwise the divider between memory and disks.
+priv fn Ui.separator(mut ui: Ui, line: Rect, left: bool, right: bool) {
     if line.is_empty() { return }
     let p = ui.p
     let end = rect(line.right(), line.y, 1, 1)
-    ui.text(rect(line.x - 1, line.y, 1, 1), "├", ink(if disk { p.divider } else { p.mem }))
+    ui.text(rect(line.x - 1, line.y, 1, 1), "├", ink(if left { p.mem } else { p.divider }))
     ui.repeat(line, '─', p.divider)
-    ui.text(end, if ui.symbol(end.x, end.y) == '├' { "┼" } else { "┤" }, ink(p.mem))
+    ui.text(end, if ui.symbol(end.x, end.y) == '├' { "┼" } else { "┤" }, ink(if right { p.mem } else { p.divider }))
 }
 
-priv fn Ui.mem_stats(mut ui: Ui, box: Rect, d: Dashboard) {
+/// `split` is true beside the disk list.
+priv fn Ui.mem_stats(mut ui: Ui, box: Rect, d: Dashboard, split: bool) {
     let p = ui.p
     let s = d.system
     let area = box
@@ -75,18 +86,19 @@ priv fn Ui.mem_stats(mut ui: Ui, box: Rect, d: Dashboard) {
     let total = take_top(mut area, 1)
     ui.text(total, " Total:", bold(p.title))
     let size = side_human(s.mem_total, false)
-    ui.text(right(total, width(size) + 1), size, ink(p.title))
+    ui.text(right(total, width(size) + 1), size, bold(p.title))
     // 0 marks the short form: label, graph and size on one line each.
     let graph_h = if area.h >= 8 { (area.h - 4) / 4 } else { 0 }
-    ui.mem_stat(mut area, "Used", percent(s.mem_used, s.mem_total), s.mem_used, d.history.mem, .Used, graph_h)
-    ui.mem_stat(mut area, "Available", percent(s.mem_available, s.mem_total), s.mem_available, d.history.available, .Available, graph_h)
-    ui.mem_stat(mut area, "Cached", percent(s.mem_cached, s.mem_total), s.mem_cached, d.history.cached, .Cached, graph_h)
-    ui.mem_stat(mut area, "Free", percent(s.mem_free, s.mem_total), s.mem_free, d.history.free, .Free, graph_h)
-    ui.separator(row(area, 0), false)
+    ui.mem_stat(mut area, "Used", percent(s.mem_used, s.mem_total), s.mem_used, d.history.mem, .Used, graph_h, split)
+    ui.mem_stat(mut area, "Available", percent(s.mem_available, s.mem_total), s.mem_available, d.history.available, .Available, graph_h, split)
+    ui.mem_stat(mut area, "Cached", percent(s.mem_cached, s.mem_total), s.mem_cached, d.history.cached, .Cached, graph_h, split)
+    ui.mem_stat(mut area, "Free", percent(s.mem_free, s.mem_total), s.mem_free, d.history.free, .Free, graph_h, split)
+    ui.separator(row(area, 0), true, !split)
 }
 
 priv fn Ui.mem_stat(
     mut ui: Ui, mut area: Rect, label: str, share: f64, value: u64, history: Series, gradient: Gradient, graph_h: u64,
+    split: bool,
 ) {
     if area.is_empty() { return }
     let p = ui.p
@@ -96,23 +108,23 @@ priv fn Ui.mem_stat(
         let label_w: u64 = if line.w >= 25 { 5 } else { 1 }
         ui.text(cols(line, 1, label_w), label, bold(p.title))
         let x = label_w + 2
-        ui.graph(cols(line, x, sat_sub(line.w, x + width(size) + 1)), history, 100, gradient, false)
+        ui.graph(cols(line, x, sat_sub(line.w, x + width(size) + 1)), history, 100, gradient, false, false)
         ui.text(right(line, width(size)), size, ink(p.title))
         return
     }
     let size = side_ruled(value)
     let header = take_top(mut area, 1)
-    ui.separator(header, false)
+    ui.separator(header, true, !split)
     let title = label[0..min(label.len(), if area.w > 20 { 10 } else { 5 })]
-    ui.text(cols(header, 1, header.w), "$title:", bold(p.title))
-    ui.text(right(header, width(size) + 1), size, ink(p.main))
+    ui.text(cols(header, 1, header.w), "$title:", ink(p.main))
+    ui.ruled(right(header, width(size) + 1), size, ink(p.main))
     let chart = take_top(mut area, graph_h)
     let pct = "${pad_left(fixed(share, 0), 3)}%"
     if graph_h == 1 {
-        ui.graph(cols(chart, 0, sat_sub(chart.w, 6)), history, 100, gradient, false)
+        ui.graph(cols(chart, 0, sat_sub(chart.w, 6)), history, 100, gradient, false, false)
         ui.text(right(chart, 4), pct, ink(p.main))
     } else {
-        ui.graph(chart, history, 100, gradient, false)
+        ui.graph(chart, history, 100, gradient, false, false)
         ui.text(chart, pct, ink(p.graph_text))
     }
 }
@@ -152,7 +164,7 @@ priv fn Ui.disk_rows(mut ui: Ui, box: Rect, d: Dashboard) {
     if disks > 0 { ui.disk_row(mut area, d, .Some(0), fit) }
     if swap { ui.disk_row(mut area, d, .None, fit) }
     for i in 1..max(disks, 1) { ui.disk_row(mut area, d, .Some(i), fit) }
-    ui.separator(row(area, 0), true)
+    ui.separator(row(area, 0), false, true)
 }
 
 /// One disk, or swap when `index` is `.None`.
@@ -162,7 +174,7 @@ priv fn Ui.disk_row(mut ui: Ui, mut area: Rect, d: Dashboard, index: Option<u64>
     let used = if index is .Some(i) { d.system.disks[i].used } else { d.system.swap_used }
     let total = if index is .Some(i) { d.system.disks[i].total } else { d.system.swap_total }
     let header = take_top(mut area, 1)
-    ui.separator(header, true)
+    ui.separator(header, false, true)
     let size = if area.is_empty() {
         "${short_bytes(used)}/${short_bytes(total)}"
     } else if fit.big {
@@ -176,7 +188,7 @@ priv fn Ui.disk_row(mut ui: Ui, mut area: Rect, d: Dashboard, index: Option<u64>
     } else {
         ui.text(name_cell, "swap", bold(p.title))
     }
-    ui.text(right(header, width(size) + 1), size, ink(p.title))
+    ui.ruled(right(header, width(size) + 1), size, bold(p.title))
     if area.is_empty() { return }
     if index is .Some(i) && d.io_mode {
         let line = take_top(mut area, 1)
@@ -190,7 +202,7 @@ priv fn Ui.disk_row(mut ui: Ui, mut area: Rect, d: Dashboard, index: Option<u64>
                 ui.text(line, " IO% ", ink(p.main))
                 let graph = cols(line, 5, sat_sub(line.w, 6))
                 ui.repeat(graph, '⣀', p.dim)
-                ui.graph(graph, hist, 100, .Available, false)
+                ui.graph(graph, hist, 100, .Available, false, false)
             }
         }
         ui.disk_meter(mut area, "Used", used, total, .Used, fit.big)
@@ -232,8 +244,10 @@ pub fn Ui.network(mut ui: Ui, a: Rect, d: Dashboard) {
         stats.h = height
         let box = stats
         stats = ui.panel(box, "", '3', p.divider)
-        ui.text(cols(box, 2, 10), "┐download┌", bold(p.title))
-        ui.text(cols(row(box, height - 1), 2, 8), "┘upload└", bold(p.title))
+        ui.text(cols(box, 2, 10), "┐        ┌", ink(p.divider))
+        ui.text(cols(box, 3, 8), "download", bold(p.title))
+        ui.text(cols(row(box, height - 1), 2, 8), "┘      └", ink(p.divider))
+        ui.text(cols(row(box, height - 1), 3, 6), "upload", bold(p.title))
     }
     let down = d.history.down.peak()
     let up = d.history.up.peak()
@@ -251,7 +265,7 @@ priv fn net_ceiling(d: Dashboard, peak: u64) -> u64 { if d.net_auto { max(peak, 
 
 /// One direction's history and the rate its full height stands for.
 priv fn Ui.net_scale(mut ui: Ui, a: Rect, history: Series, top: u64, upload: bool) {
-    ui.graph(a, history, top, if upload { .Upload } else { .Download }, upload)
+    ui.graph(a, history, top, if upload { .Upload } else { .Download }, upload, true)
     ui.text(row(a, if upload { sat_sub(a.h, 1) } else { 0 }), short_bytes(top), ink(ui.p.graph_text))
 }
 
@@ -286,23 +300,24 @@ priv fn Ui.net_controls(mut ui: Ui, a: Rect, d: Dashboard, name: str, ip: str) {
     let interface = right(a, n + 9)
     ui.text(interface, "┐", ink(p.net))
     ui.button(cols(interface, 1, 3), "<b ", .Key('b'), p.hot)
-    ui.text(cols(interface, 4, n), name, ink(p.title))
+    ui.text(cols(interface, 4, n), name, bold(p.title))
     ui.button(right(interface, 5), " n>", .Key('n'), p.hot)
     ui.text(right(interface, 2), "┌", ink(p.net))
     let room = sat_sub(a.w, n + 9)
     let bottom_x: u64 = 2
     let labels: [str; 3] = ["zero", "auto", "sync"]
     let keys: [u32; 3] = ['z', 'a', 'y']
-    let active: [bool; 3] = [true, d.net_auto, d.net_sync]
+    let active: [bool; 3] = [d.zero_rx + d.zero_tx > 0, d.net_auto, d.net_sync]
     for i in 0..3u64 {
         // Switches that do not fit beside the interface go to the bottom border.
         let bottom = room < 14
         let slot = if bottom { cols(row(a, a.h - 1), bottom_x, 6) } else { cols(a, room - 6, 6) }
         if bottom { bottom_x += 6 } else { room -= 6 }
-        ui.badge(slot, labels[i], keys[i], p.net, bottom)
-        if !active[i] { ui.text(cols(slot, 1, 4), labels[i], ink(p.dim)) }
+        ui.badge(slot, labels[i], keys[i], p.net, bottom, active[i])
     }
     if !ip.is_empty() && width(ip) <= sat_sub(room, 10) {
-        ui.text(cols(a, 8, room - 8), "┐$ip┌", bold(p.title))
+        ui.text(cols(a, 8, 1), "┐", ink(p.net))
+        ui.text(cols(a, 9, width(ip)), ip, bold(p.title))
+        ui.text(cols(a, 9 + width(ip), 1), "┌", ink(p.net))
     }
 }

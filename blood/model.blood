@@ -7,6 +7,8 @@ pub struct System {
     cores: Vec<f64> = []
     freq_mhz: u64 = 0
     temp_c: Option<f64> = .None
+    /// The sensor's critical temperature, the top of its graph.
+    temp_max: u64 = 95
     battery: Option<str> = .None
     load: [f64; 3] = [0.0; 3]
     uptime: u64 = 0
@@ -75,20 +77,20 @@ pub struct Process {
 
 pub fn Process.id(p: Process) -> ProcId { ProcId { pid: p.pid, start: p.start } }
 
-/// The ten whole-percent samples behind five braille cells, oldest first and right-aligned.
+/// The ten samples behind five braille cells, in tenths of a percent, oldest first and right-aligned.
 @derive(Copy)
 pub struct CpuHistory {
-    samples: [u8; 10] = [0; 10]
+    samples: [u16; 10] = [0; 10]
     len: u8 = 0
 }
 
 pub fn CpuHistory.push(mut h: CpuHistory, percent: f64) {
     for i in 0..9u64 { h.samples[i] = h.samples[i + 1] }
-    h.samples[9] = std.f64.round(percent).to_u8()
+    h.samples[9] = std.f64.round(percent * 10.0).to_u16()
     if h.len < 10 { h.len += 1 }
 }
 
-/// Sample `i` counted back from the newest.
+/// Sample `i` counted back from the newest, in tenths of a percent.
 pub fn CpuHistory.newest(h: CpuHistory, i: u64) -> Option<u64> {
     if i < h.len.to_u64() { .Some(h.samples[9 - i].to_u64()) } else { .None }
 }
@@ -216,6 +218,9 @@ pub struct Dashboard {
     history: History = History {}
     network: u64 = 0
     selected: u64 = 0
+    /// Whether a row has been chosen. As in btop, none is until the list is navigated or clicked,
+    /// and only a chosen row is highlighted or acted on.
+    picked: bool = false
     scroll: u64 = 0
     page: u64 = 0
     detail: Option<ProcId> = .None

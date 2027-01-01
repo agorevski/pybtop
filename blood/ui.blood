@@ -107,19 +107,27 @@ pub fn Ui.button(mut ui: Ui, a: Rect, label: str, action: Action, color: termina
     }
 }
 
-/// A clickable `┐label┌` tab on a border (`┘label└` on a bottom one), `key` highlighted.
-pub fn Ui.badge(mut ui: Ui, a: Rect, label: str, key: u32, border: terminal.Color, bottom: bool) {
+/// `s`, which ends in `%`, with the number in `color` and the sign in the main colour.
+pub fn Ui.share(mut ui: Ui, a: Rect, s: str, color: terminal.Color) {
+    ui.text(a, s, ink(color))
+    ui.text(cols(a, sat_sub(width(s), 1), 1), "%", ink(ui.p.main))
+}
+
+/// A clickable `┐label┌` tab on a border (`┘label└` on a bottom one), `key` highlighted. Tabs that
+/// switch something are bold (`strong`) while it is on.
+pub fn Ui.badge(mut ui: Ui, a: Rect, label: str, key: u32, border: terminal.Color, bottom: bool, strong: bool) {
     let w = width(label)
     if a.is_empty() || a.w < w + 2 { return }
     let p = ui.p
     let edge = row(a, 0)
     let inside = cols(edge, 1, w)
     ui.text(edge, if bottom { "┘" } else { "┐" }, ink(border))
-    ui.text(inside, label, ink(p.title))
+    ui.text(inside, label, Ink { fg: p.title, bold: strong })
     let letter = std.text.from_scalar(key)
-    let at = label.find(letter) ?? std.u64.MAX
+    // btop marks the last letter of "tree", not the first match.
+    let at = if label == "tree" { 3 } else { label.find(letter) ?? std.u64.MAX }
     if at != std.u64.MAX {
-        ui.text(cols(inside, width(label[0..at]), w), letter, bold(p.hot))
+        ui.text(cols(inside, width(label[0..at]), w), letter, Ink { fg: p.hot, bold: strong })
     }
     ui.text(cols(edge, w + 1, 1), if bottom { "└" } else { "┌" }, ink(border))
     ui.hit(inside, .Key(key))
@@ -133,7 +141,7 @@ pub fn Ui.panel(mut ui: Ui, a: Rect, label: str, key: u32, color: terminal.Color
         let p = ui.p
         let digit = match key { '1' => "¹", '2' => "²", '3' => "³", '4' => "⁴", _ => "" }
         let edge = cols(row(a, 0), 2, sat_sub(a.w, 3))
-        ui.badge(edge, "$digit$label", key, color, false)
+        ui.badge(edge, "$digit$label", key, color, false, true)
         ui.text(cols(edge, 1, 1), digit, bold(p.hot))
         ui.text(cols(edge, 1 + width(digit), width(label)), label, bold(p.title))
     }

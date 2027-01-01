@@ -176,6 +176,8 @@ priv struct Session {
     cli: Cli
     /// The saved GPU preference `--no-gpu` overrides for one run.
     configured_gpu: bool
+    /// The saved colour mode `-lc`, `-t` or `+t` overrides for one run.
+    configured_low_color: bool
     original: str
 }
 
@@ -189,6 +191,9 @@ priv fn finish(mut app: App, times: Timings, session: Session) -> u8 needs { std
     }
     if app.settings.serialize() != session.original {
         if session.cli.no_gpu && !app.settings.d.show_gpu { app.settings.d.show_gpu = session.configured_gpu }
+        if session.cli.low_color is .Some(asked) && app.settings.d.low_color == asked {
+            app.settings.d.low_color = session.configured_low_color
+        }
         let saved = try save_settings(app.settings.serialize())
         if saved is .Err(e) { return complain("cannot save settings: ${e.path}") }
     }
@@ -370,8 +375,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         }
         let app = App.new(Settings.load(cli))
         let configured_gpu = app.settings.d.show_gpu
+        let configured_low_color = app.settings.d.low_color
+        if cli.low_color is .Some(asked) { app.settings.d.low_color = asked }
         if cli.no_gpu { app.settings.d.show_gpu = false }
-        let session = Session { cli, configured_gpu, original: app.settings.serialize() }
+        let session = Session { cli, configured_gpu, configured_low_color, original: app.settings.serialize() }
         let times = Timings { start }
         try { run(mut app, mut times, session)? } catch { RunError { message } => { return complain(message) } }
         0

@@ -168,7 +168,6 @@ pub fn Settings.load(cli: Cli) -> Settings needs { std.sys.Env, std.sys.Fs } {
         }
     }
     s.d.interval = cli.interval ?? s.d.interval
-    s.d.low_color = cli.low_color ?? s.d.low_color
     if cli.preset is .Some(id) { s.apply_preset(id) }
     s
 }
